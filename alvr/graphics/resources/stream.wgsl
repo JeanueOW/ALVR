@@ -24,6 +24,7 @@ override UPSCALE_EDGE_THRESHOLD: f32 = 4.0/255.0;
 override UPSCALE_EDGE_SHARPNESS: f32 = 2.0;
 
 override ENABLE_FFE: bool = false;
+override ENABLE_BICUBIC_FOVEATION: bool = false;
 
 @group(0) @binding(0) var stream_texture: texture_2d<f32>;
 @group(0) @binding(1) var stream_sampler: sampler;
@@ -56,9 +57,48 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return result;
 }
 
+fn sample_stream(uv: vec2f) -> vec3f {
+    return textureSampleLevel(stream_texture, stream_sampler, uv, 0.0).rgb;
+}
+
+fn sample_foveation(uv: vec2f, compressed: vec2<bool>) -> vec3f {
+    if !any(compressed) {
+        return sample_stream(uv);
+    }
+
+    let size = vec2f(textureDimensions(stream_texture));
+    let pixel = uv * size - 0.5;
+    let base = floor(pixel) + 0.5;
+    let t = fract(pixel);
+
+    // Merge the positive Catmull-Rom taps with hardware linear filtering.
+    let w0 = select(vec2f(0.0), -0.5 * t * (1.0 - t) * (1.0 - t), compressed);
+    let w3 = select(vec2f(0.0), -0.5 * t * t * (1.0 - t), compressed);
+    let w2 = t * (0.5 + t * (2.0 - 1.5 * t));
+    let w12 = 1.0 - w0 - w3;
+    let middle = select(uv, (base + w2 / w12) / size, compressed);
+    let first = (base - 1.0) / size;
+    let last = (base + 2.0) / size;
+
+    var color = sample_stream(middle) * (w12.x * w12.y);
+    if compressed.x {
+        color += sample_stream(vec2f(first.x, middle.y)) * (w0.x * w12.y);
+        color += sample_stream(vec2f(last.x, middle.y)) * (w3.x * w12.y);
+    }
+    if compressed.y {
+        color += sample_stream(vec2f(middle.x, first.y)) * (w12.x * w0.y);
+        color += sample_stream(vec2f(middle.x, last.y)) * (w12.x * w3.y);
+    }
+
+    // Remove the four omitted corner weights from the normalization.
+    let outer = w0 + w3;
+    return clamp(color / (1.0 - outer.x * outer.y), vec3f(0.0), vec3f(1.0));
+}
+
 @fragment
 fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
     var corrected_uv = uv;
+    var compressed = vec2<bool>(false);
     // tell upscaler to target a lower resolution for the edges
     var upscale_source_resolution = 1.0;
     if ENABLE_FFE {
@@ -87,9 +127,11 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         let right_edge = (-b_right + sqrt(b_right * b_right - 4.0 * (c_right - a_right * corrected_uv))) / (2.0 * a_right);
 
         if corrected_uv.x < lo_bound.x {
+            compressed.x = true;
             corrected_uv.x = left_edge.x;
             upscale_source_resolution = upscale_source_resolution * edge_ratio.x;
         } else if corrected_uv.x > hi_bound.x {
+            compressed.x = true;
             corrected_uv.x = right_edge.x;
             upscale_source_resolution = upscale_source_resolution * edge_ratio.x;
         } else {
@@ -97,9 +139,11 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         }
 
         if corrected_uv.y < lo_bound.y {
+            compressed.y = true;
             corrected_uv.y = left_edge.y;
             upscale_source_resolution = upscale_source_resolution * edge_ratio.y;
         } else if corrected_uv.y > hi_bound.y {
+            compressed.y = true;
             corrected_uv.y = right_edge.y;
             upscale_source_resolution = upscale_source_resolution * edge_ratio.y;
         } else {
@@ -116,6 +160,8 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
     var color: vec3f;
     if ENABLE_UPSCALING {
         color = sgsr(vec4f(corrected_uv.x, corrected_uv.y, 0.0, 0.0), upscale_source_resolution).xyz;
+    } else if ENABLE_BICUBIC_FOVEATION {
+        color = sample_foveation(corrected_uv, compressed);
     } else {
         color = textureSample(stream_texture, stream_sampler, corrected_uv).rgb;
     }
@@ -127,7 +173,7 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         color = condition * lowValues + (1.0 - condition) * highValues;
     }
 
-    if ENCODING_GAMMA != 0.0 {
+    if ENCODING_GAMMA != 0.0 && ENCODING_GAMMA != 1.0 {
         let enc_condition = vec3f(f32(color.r < 0.0), f32(color.g < 0.0), f32(color.b < 0.0));
         let enc_lowValues = color;
         let enc_highValues = pow(color, vec3f(ENCODING_GAMMA));

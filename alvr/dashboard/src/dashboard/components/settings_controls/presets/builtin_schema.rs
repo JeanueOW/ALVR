@@ -189,7 +189,8 @@ pub fn foveation_preset_schema() -> PresetSchemaNode {
             "Foveation affects pixelation on the edges of \
             the screen and significantly reduces codec latency. 
 It is not recommended to fully disable it, as it may cause \
-shutterring and high encode/decode latency!"
+shutterring and high encode/decode latency!
+Quest 3 quality keeps a larger, less compressed frame (4096x2048 at 3072x3264 per eye) and is intended for high bitrates."
                 .into(),
         )]
         .into_iter()
@@ -199,6 +200,7 @@ shutterring and high encode/decode latency!"
             ("Light", [0.80, 0.80], [8.0, 8.0]),
             ("Medium", [0.66, 0.60], [6.0, 6.0]),
             ("High", [0.45, 0.40], [4.0, 5.0]),
+            ("Quest 3 quality", [0.50, 0.44], [3.0, 3.0]),
         ]
         .into_iter()
         .map(|(key, center_size, edge_ratio)| {

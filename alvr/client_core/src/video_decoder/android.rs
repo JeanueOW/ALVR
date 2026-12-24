@@ -321,6 +321,9 @@ fn decoder_lifecycle(
                 }
             }
             Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => continue,
+            Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
+                info!("Decoder output format: {}", decoder.output_format());
+            }
             Ok(i) => info!("Decoder dequeue event: {i:?}"),
             Err(e) => {
                 error!("Decoder dequeue error: {e}");

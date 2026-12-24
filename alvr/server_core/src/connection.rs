@@ -26,8 +26,8 @@ use alvr_packets::{
     VideoPacketHeader,
 };
 use alvr_session::{
-    BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize, H264Profile, Settings,
-    SocketTransport, SteamvrHmdInitConfig,
+    BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FoveatedEncodingConfig, FrameSize,
+    H264Profile, Settings, SocketTransport, SteamvrHmdInitConfig,
 };
 use alvr_sockets::{
     CLIENT_PORT, HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, SocketConnection,
@@ -65,6 +65,71 @@ fn is_streaming(client_hostname: &str) -> bool {
         .client_list()
         .get(client_hostname)
         .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
+}
+
+fn compute_foveation_params(
+    config: &FoveatedEncodingConfig,
+    view_resolution: UVec2,
+    max_encoded_view_resolution: UVec2,
+) -> (AlvrFoveatedEncodingParams, UVec2) {
+    let mut params = AlvrFoveatedEncodingParams {
+        edge_ratio: config.edge_ratio,
+        ..Default::default()
+    };
+    let mut original = UVec2::ZERO;
+
+    for (axis, resolution) in view_resolution.to_array().into_iter().enumerate() {
+        let resolution = resolution as f32;
+        let ratio = config.edge_ratio[axis].max(1.0);
+        let edge_size = resolution - config.center_size[axis] * resolution;
+        let step = ratio as f64 * 2.0;
+        let max_steps = (resolution as f64 / step).floor().max(1.0);
+        let mut steps = (edge_size as f64 / step).ceil();
+        if ratio > 1.0 {
+            // Leave at least one ratio-sized interval on each side of the center.
+            steps = steps.clamp(1.0, max_steps);
+        }
+
+        // Preserve the C++ encoder's operation order and double intermediates.
+        let geometry = |steps: f64| {
+            let center = (1.0 - steps * step / resolution as f64) as f32;
+            let scale = (center as f64 + (1.0 - center as f64) / ratio as f64) as f32;
+            (center, scale * resolution)
+        };
+        let encode = |optimized: f32| (optimized / 32.0).ceil() as u32 * 32;
+        let (mut center, mut optimized) = geometry(steps);
+        let mut encoded = encode(optimized);
+        original[axis] = encoded;
+
+        if ratio > 1.0 {
+            while encoded > max_encoded_view_resolution[axis] && steps < max_steps {
+                steps += 1.0;
+                (center, optimized) = geometry(steps);
+                encoded = encode(optimized);
+            }
+
+            // Each step consumes 2 * (ratio - 1) encoded pixels. Test the rounded
+            // geometry directly so floating-point error cannot overrun the frame.
+            while encoded <= max_encoded_view_resolution[axis] && steps > 1.0 {
+                let (next_center, next_optimized) = geometry(steps - 1.0);
+                if next_optimized > encoded as f32 {
+                    break;
+                }
+                steps -= 1.0;
+                (center, optimized) = (next_center, next_optimized);
+            }
+        }
+
+        let edge_size = resolution - center * resolution;
+        let shift = align_foveation_center_shift(config.center_shift[axis], edge_size, ratio);
+        params.encoded_view_resolution[axis] = encoded;
+        params.view_ratio[axis] = optimized / encoded as f32;
+        params.center_size[axis] = center;
+        params.center_shifts[0][axis] = shift;
+        params.center_shifts[1][axis] = shift;
+    }
+
+    (params, original)
 }
 
 pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_ratio: f32) -> f32 {
@@ -228,6 +293,7 @@ pub fn compute_restart_settings_hash(
     (nvenc.tuning_preset as u32).hash(&mut h);
     (nvenc.multi_pass as u32).hash(&mut h);
     (nvenc.adaptive_quantization_mode as u32).hash(&mut h);
+    nvenc.center_quality_bias.hash(&mut h);
     nvenc.low_delay_key_frame_scale.hash(&mut h);
     nvenc.refresh_rate.hash(&mut h);
     nvenc.enable_intra_refresh.hash(&mut h);
@@ -684,58 +750,45 @@ fn connection_pipeline(
         warn!("Chosen refresh rate not supported. Using {fps}Hz");
     }
 
+    let codec = if initial_settings.video.preferred_codec == CodecType::AV1 {
+        let codec = if streaming_caps.encoder_av1 {
+            CodecType::AV1
+        } else {
+            CodecType::Hevc
+        };
+
+        if codec != CodecType::AV1 {
+            warn!("AV1 encoding is not supported by the client.");
+        }
+
+        codec
+    } else {
+        initial_settings.video.preferred_codec
+    };
+
     let foveated_encoding = if let Switch::Enabled(config) =
         &initial_settings.video.foveated_encoding
     {
         if streaming_caps.foveated_encoding || config.force_enable {
-            let mut params = AlvrFoveatedEncodingParams {
-                edge_ratio: config.edge_ratio,
-                ..Default::default()
+            let limit = match codec {
+                CodecType::H264 => UVec2::new(2048, 4096),
+                CodecType::Hevc | CodecType::AV1 => UVec2::new(4096, 8192),
             };
-
-            for (axis, resolution) in transcoding_view_resolution
-                .to_array()
-                .into_iter()
-                .enumerate()
-            {
-                let resolution = resolution as f32;
-                // # Safety: `axis` comes from a two-element resolution array, and each
-                // configuration array also contains exactly two axes.
-                let (center_size, center_shift, edge_ratio) = (
-                    config.center_size[axis],
-                    config.center_shift[axis],
-                    config.edge_ratio[axis],
-                );
-                let edge_size = resolution - center_size * resolution;
-
-                // Preserve the existing C++ encoder's operation order and double intermediates.
-                let center_size = (1.0
-                    - (edge_size as f64 / (edge_ratio as f64 * 2.0)).ceil()
-                        * (edge_ratio as f64 * 2.0)
-                        / resolution as f64) as f32;
-                let edge_size = resolution - center_size * resolution;
-                let center_shift =
-                    align_foveation_center_shift(center_shift, edge_size, edge_ratio);
-
-                let scale =
-                    (center_size as f64 + (1.0 - center_size as f64) / edge_ratio as f64) as f32;
-                let optimized_resolution = scale * resolution;
-                let encoded_resolution = (optimized_resolution / 32.0).ceil() as u32 * 32;
-
-                // # Safety: `axis` is 0 or 1; all output axis arrays and the eye array have length 2.
-                (
-                    params.encoded_view_resolution[axis],
-                    params.view_ratio[axis],
-                    params.center_size[axis],
-                    params.center_shifts[0][axis],
-                    params.center_shifts[1][axis],
-                ) = (
-                    encoded_resolution,
-                    optimized_resolution / encoded_resolution as f32,
-                    center_size,
-                    center_shift,
-                    center_shift,
-                );
+            let (params, original) =
+                compute_foveation_params(config, transcoding_view_resolution, limit);
+            for (axis, name) in ["width", "height"].into_iter().enumerate() {
+                if original[axis] > limit[axis] {
+                    let encoded = params.encoded_view_resolution[axis];
+                    let status = if encoded > limit[axis] {
+                        "still exceeds the limit at the smallest center"
+                    } else {
+                        "reduced to fit"
+                    };
+                    warn!(
+                        "Foveated per-eye {name} changed from {} to {encoded} pixels ({status}, codec limit {})",
+                        original[axis], limit[axis]
+                    );
+                }
             }
 
             Some(params)
@@ -776,6 +829,11 @@ fn connection_pipeline(
         enable_10_bits_encoding = false
     }
 
+    if enable_10_bits_encoding && codec == CodecType::H264 {
+        warn!("H.264 does not support 10-bit encoding. Using 8-bit encoding.");
+        enable_10_bits_encoding = false;
+    }
+
     let enable_hdr = initial_settings
         .video
         .encoder_config
@@ -788,22 +846,6 @@ fn connection_pipeline(
         .encoder_config
         .encoding_gamma
         .unwrap_or(streaming_caps.preferred_encoding_gamma);
-
-    let codec = if initial_settings.video.preferred_codec == CodecType::AV1 {
-        let codec = if streaming_caps.encoder_av1 {
-            CodecType::AV1
-        } else {
-            CodecType::Hevc
-        };
-
-        if codec != CodecType::AV1 {
-            warn!("AV1 encoding is not supported by the client.");
-        }
-
-        codec
-    } else {
-        initial_settings.video.preferred_codec
-    };
 
     #[cfg(not(target_os = "windows"))]
     let game_audio_sample_rate = 44100;
@@ -849,7 +891,9 @@ fn connection_pipeline(
             enable_hdr,
             ext_str: String::new(),
         }
-        .with_ext(NegotiatedStreamingConfigExt {}),
+        .with_ext(NegotiatedStreamingConfigExt {
+            use_10bit_encoder: enable_10_bits_encoding,
+        }),
     )
     .to_con()?;
 
@@ -1561,4 +1605,87 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H264_LIMIT: UVec2 = UVec2::new(2048, 4096);
+    const VIEW: UVec2 = UVec2::new(3072, 3264);
+
+    fn config(center_size: [f32; 2], edge_ratio: [f32; 2]) -> FoveatedEncodingConfig {
+        FoveatedEncodingConfig {
+            force_enable: false,
+            center_size,
+            center_shift: [0.4, 0.1],
+            edge_ratio,
+        }
+    }
+
+    fn check_geometry(view: UVec2, params: &AlvrFoveatedEncodingParams) {
+        assert_eq!(params.center_shifts[0], params.center_shifts[1]);
+        for axis in 0..2 {
+            assert_eq!(params.encoded_view_resolution[axis] % 32, 0);
+            assert!(params.view_ratio[axis] > 0.0 && params.view_ratio[axis] <= 1.0);
+            let edge = view[axis] as f32 * (1.0 - params.center_size[axis]);
+            let offset = edge * 0.5 * (1.0 + params.center_shifts[0][axis]);
+            for pixel in [offset, offset / params.edge_ratio[axis]] {
+                assert!((pixel - pixel.round()).abs() < 1e-2, "{pixel}");
+            }
+        }
+    }
+
+    #[test]
+    fn high_preset_uses_padding() {
+        let (params, original) =
+            compute_foveation_params(&config([0.45, 0.4], [4.0, 5.0]), VIEW, H264_LIMIT);
+        assert_eq!(original.to_array(), [1824, 1696]);
+        assert_eq!(params.encoded_view_resolution, original.to_array());
+        assert_eq!(params.center_size[0] * 3072.0, 1408.0);
+        check_geometry(VIEW, &params);
+    }
+
+    #[test]
+    fn quest_quality_fills_frame() {
+        let (params, _) =
+            compute_foveation_params(&config([0.5, 0.44], [3.0; 2]), VIEW, H264_LIMIT);
+        assert_eq!(params.encoded_view_resolution, [2048, 2048]);
+        assert_eq!(params.view_ratio, [1.0; 2]);
+        assert_eq!(params.center_size[0] * 3072.0, 1536.0);
+        assert_eq!(params.center_size[1] * 3264.0, 1440.0);
+        check_geometry(VIEW, &params);
+    }
+
+    #[test]
+    fn aligns_center_in_source_and_encoded_pixels() {
+        for ratio in 1..=10 {
+            for size in [0.0, 0.32, 0.66, 0.99, 1.0] {
+                for shift in [-1.0, -0.35, 0.0, 0.4, 1.0] {
+                    let mut config = config([size; 2], [ratio as f32; 2]);
+                    config.center_shift = [shift, -shift];
+                    let (params, _) = compute_foveation_params(&config, VIEW, H264_LIMIT);
+                    check_geometry(VIEW, &params);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn h264_limits_per_eye_width() {
+        let view = UVec2::new(3392, 3616);
+        let (params, original) =
+            compute_foveation_params(&config([0.5, 0.44], [3.0; 2]), view, H264_LIMIT);
+        assert!(original.x > H264_LIMIT.x);
+        assert_eq!(params.encoded_view_resolution[0], H264_LIMIT.x);
+        check_geometry(view, &params);
+    }
+
+    #[test]
+    fn impossible_limit_keeps_smallest_center() {
+        let (params, _) =
+            compute_foveation_params(&config([0.5; 2], [3.0; 2]), VIEW, UVec2::splat(512));
+        assert_eq!(params.center_size, [0.0; 2]);
+        check_geometry(VIEW, &params);
+    }
 }

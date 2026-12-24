@@ -193,6 +193,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_encoderQualityPreset: video.encoder_config.quality_preset as u32,
         m_amdBitrateCorruptionFix: video.bitrate.image_corruption_fix,
         m_nvencQualityPreset: nvenc.quality_preset as u32,
+        m_nvencCenterQualityBias: nvenc.center_quality_bias,
         m_rateControlMode: video.encoder_config.rate_control_mode as u32,
         m_fillerData: video.encoder_config.filler_data,
         m_entropyCoding: video.encoder_config.entropy_coding as u32,

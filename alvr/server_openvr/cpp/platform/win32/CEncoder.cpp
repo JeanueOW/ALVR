@@ -1,4 +1,5 @@
 #include "CEncoder.h"
+#include <cmath>
 
 CEncoder::CEncoder()
     : m_bExiting(false)
@@ -14,23 +15,76 @@ CEncoder::~CEncoder() {
 }
 
 void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
-    m_FrameRender = std::make_shared<FrameRender>(d3dRender);
-    m_FrameRender->Startup();
+    const auto* settings = Settings_Instance();
+    ComPtr<IDXGIDevice> device;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC adapterDesc = { };
+    const bool preferNvenc = !settings->m_forceSwEncoding
+        && SUCCEEDED(d3dRender->GetDevice()->QueryInterface(IID_PPV_ARGS(&device)))
+        && SUCCEEDED(device->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&adapterDesc))
+        && adapterDesc.VendorId == 0x10DE;
+
     uint32_t encoderWidth, encoderHeight;
-    m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
+    auto startRenderer = [&](bool outputYuv) {
+        m_FrameRender = std::make_shared<FrameRender>(d3dRender, outputYuv);
+        if (!m_FrameRender->Startup()) {
+            throw MakeException("FrameRender startup failed.");
+        }
+        m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
+    };
+    auto startEncoder = [&](std::shared_ptr<VideoEncoder> encoder, unsigned int bias = 0) {
+        encoder->Initialize();
+        m_videoEncoder = encoder;
+
+        D3D11_TEXTURE2D_DESC desc;
+        m_FrameRender->GetTexture()->GetDesc(&desc);
+        const char* format = desc.Format == DXGI_FORMAT_NV12 ? "NV12"
+            : desc.Format == DXGI_FORMAT_P010                ? "P010"
+                                                             : "RGBA8_SRGB";
+        const auto& center = settings->m_foveatedEncoding.centerSize;
+        const bool ffr = settings->m_enableFoveatedEncoding;
+        const bool refinedChroma = !settings->m_enableHdr
+            && (desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010);
+        Info(
+            "Encoder input %s %ux%u, 1:1 center per eye %ldx%ld, center quality bias %u%s\n",
+            format,
+            desc.Width,
+            desc.Height,
+            std::lround(settings->m_renderWidth * 0.5 * (ffr ? center[0] : 1.0)),
+            std::lround(settings->m_renderHeight * (ffr ? center[1] : 1.0)),
+            bias,
+            refinedChroma ? ", refined chroma" : ""
+        );
+    };
+    auto startNvenc = [&]() {
+        Debug("Try to use VideoEncoderNVENC.\n");
+        auto encoder = std::make_shared<VideoEncoderNVENC>(d3dRender, m_FrameRender);
+        startEncoder(encoder, encoder->GetCenterQualityBias());
+    };
 
     Exception vplException;
     Exception vceException;
     Exception nvencException;
+    if (preferNvenc) {
+        try {
+            startRenderer(true);
+            startNvenc();
+            return;
+        } catch (const std::exception& e) {
+            nvencException = Exception(e.what());
+            Warn("NVENC initialization failed, trying other encoders. %s", e.what());
+            m_FrameRender.reset();
+        }
+    }
+
+    startRenderer(false);
 #ifdef ALVR_GPL
     Exception swException;
 
     if (Settings_Instance()->m_forceSwEncoding) {
         try {
             Debug("Try to use VideoEncoderSW.\n");
-            m_videoEncoder
-                = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
-            m_videoEncoder->Initialize();
+            startEncoder(std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight));
             return;
         } catch (Exception e) {
             swException = e;
@@ -40,25 +94,22 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
 
     try {
         Debug("Try to use VideoEncoderAMF.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
+        startEncoder(std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight));
         return;
     } catch (Exception e) {
         vceException = e;
     }
-    try {
-        Debug("Try to use VideoEncoderNVENC.\n");
-        m_videoEncoder
-            = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        nvencException = e;
+    if (!preferNvenc) {
+        try {
+            startNvenc();
+            return;
+        } catch (const std::exception& e) {
+            nvencException = Exception(e.what());
+        }
     }
     try {
         Debug("Try to use VideoEncoderVPL.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderVPL>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
+        startEncoder(std::make_shared<VideoEncoderVPL>(d3dRender, encoderWidth, encoderHeight));
         return;
     } catch (Exception e) {
         vplException = e;
@@ -66,8 +117,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
 #ifdef ALVR_GPL
     try {
         Debug("Try to use VideoEncoderSW.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
+        startEncoder(std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight));
         return;
     } catch (Exception e) {
         swException = e;
@@ -90,12 +140,9 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
 }
 
 void CEncoder::SetViewParams(
-    vr::HmdRect2_t projLeft,
-    vr::HmdMatrix34_t eyeToHeadLeft,
-    vr::HmdRect2_t projRight,
-    vr::HmdMatrix34_t eyeToHeadRight
+    vr::HmdRect2_t projLeft, vr::HmdMatrix34_t, vr::HmdRect2_t projRight, vr::HmdMatrix34_t
 ) {
-    m_FrameRender->SetViewParams(projLeft, eyeToHeadLeft, projRight, eyeToHeadRight);
+    m_FrameRender->SetViewParams(projLeft, projRight);
 }
 
 bool CEncoder::CopyToStaging(

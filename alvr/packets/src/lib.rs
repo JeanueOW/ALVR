@@ -81,7 +81,7 @@ pub enum ClientConnectionResult {
 
 #[derive(Serialize, Deserialize)]
 pub struct NegotiatedStreamingConfigExt {
-    // Nothing for now
+    pub use_10bit_encoder: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -104,11 +104,11 @@ impl ClientNegotiatedStreamingConfig {
     }
 
     pub fn ext(&self) -> Result<NegotiatedStreamingConfigExt> {
-        let _ext_json = json::from_str::<json::Value>(&self.ext_str)?;
+        let ext_json = json::from_str::<json::Value>(&self.ext_str)?;
 
-        // decode values here
-
-        Ok(NegotiatedStreamingConfigExt {})
+        Ok(NegotiatedStreamingConfigExt {
+            use_10bit_encoder: ext_json["use_10bit_encoder"].as_bool().unwrap_or(false),
+        })
     }
 }
 
@@ -421,7 +421,28 @@ impl RealTimeConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathSegment, parse_path, path_to_string};
+    use super::{
+        ClientNegotiatedStreamingConfig, NegotiatedStreamingConfigExt, PathSegment, parse_path,
+        path_to_string,
+    };
+
+    #[test]
+    fn negotiated_encoder_bit_depth() {
+        let config = ClientNegotiatedStreamingConfig {
+            view_resolution: Default::default(),
+            refresh_rate_hint: 120.0,
+            game_audio_sample_rate: 48000,
+            foveated_encoding: None,
+            encoding_gamma: 1.0,
+            enable_hdr: false,
+            ext_str: "{}".into(),
+        };
+        assert!(!config.ext().unwrap().use_10bit_encoder);
+        let config = config.with_ext(NegotiatedStreamingConfigExt {
+            use_10bit_encoder: true,
+        });
+        assert!(config.ext().unwrap().use_10bit_encoder);
+    }
 
     fn debug_path(path: &str) -> String {
         format!("{:?}", parse_path(path).unwrap())

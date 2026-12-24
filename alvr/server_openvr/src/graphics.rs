@@ -5,7 +5,11 @@ static COMPRESS_AXIS_ALIGNED_CSO: &[u8] =
     include_bytes!("../cpp/platform/win32/CompressAxisAlignedPixelShader.cso");
 static COLOR_CORRECTION_CSO: &[u8] =
     include_bytes!("../cpp/platform/win32/ColorCorrectionPixelShader.cso");
-static RGBTOYUV420_CSO: &[u8] = include_bytes!("../cpp/platform/win32/rgbtoyuv420.cso");
+static RGBTOYUV420_Y_CSO: &[u8] = include_bytes!("../cpp/platform/win32/rgbtoyuv420Y.cso");
+static RGBTOYUV420_UV_CSO: &[u8] = include_bytes!("../cpp/platform/win32/rgbtoyuv420UV.cso");
+static RGBTOYUV420_STATS_CSO: &[u8] = include_bytes!("../cpp/platform/win32/rgbtoyuv420Stats.cso");
+static RGBTOYUV420_REFINE_CSO: &[u8] =
+    include_bytes!("../cpp/platform/win32/rgbtoyuv420Refine.cso");
 
 static QUAD_SHADER_COMP_SPV: &[u8] = include_bytes!("../cpp/platform/linux/shader/quad.comp.spv");
 static COLOR_SHADER_COMP_SPV: &[u8] = include_bytes!("../cpp/platform/linux/shader/color.comp.spv");
@@ -25,8 +29,14 @@ pub fn initialize_shaders() {
         crate::COMPRESS_AXIS_ALIGNED_CSO_LEN = COMPRESS_AXIS_ALIGNED_CSO.len() as _;
         crate::COLOR_CORRECTION_CSO_PTR = COLOR_CORRECTION_CSO.as_ptr();
         crate::COLOR_CORRECTION_CSO_LEN = COLOR_CORRECTION_CSO.len() as _;
-        crate::RGBTOYUV420_CSO_PTR = RGBTOYUV420_CSO.as_ptr();
-        crate::RGBTOYUV420_CSO_LEN = RGBTOYUV420_CSO.len() as _;
+        crate::RGBTOYUV420_Y_CSO_PTR = RGBTOYUV420_Y_CSO.as_ptr();
+        crate::RGBTOYUV420_Y_CSO_LEN = RGBTOYUV420_Y_CSO.len() as _;
+        crate::RGBTOYUV420_UV_CSO_PTR = RGBTOYUV420_UV_CSO.as_ptr();
+        crate::RGBTOYUV420_UV_CSO_LEN = RGBTOYUV420_UV_CSO.len() as _;
+        crate::RGBTOYUV420_STATS_CSO_PTR = RGBTOYUV420_STATS_CSO.as_ptr();
+        crate::RGBTOYUV420_STATS_CSO_LEN = RGBTOYUV420_STATS_CSO.len() as _;
+        crate::RGBTOYUV420_REFINE_CSO_PTR = RGBTOYUV420_REFINE_CSO.as_ptr();
+        crate::RGBTOYUV420_REFINE_CSO_LEN = RGBTOYUV420_REFINE_CSO.len() as _;
         crate::QUAD_SHADER_COMP_SPV_PTR = QUAD_SHADER_COMP_SPV.as_ptr();
         crate::QUAD_SHADER_COMP_SPV_LEN = QUAD_SHADER_COMP_SPV.len() as _;
         crate::COLOR_SHADER_COMP_SPV_PTR = COLOR_SHADER_COMP_SPV.as_ptr();

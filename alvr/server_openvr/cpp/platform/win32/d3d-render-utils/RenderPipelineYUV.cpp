@@ -1,157 +1,99 @@
 #include "RenderPipelineYUV.h"
 
-using namespace std::string_literals;
-
 namespace d3d_render_utils {
 
-RenderPipelineYUV::RenderPipelineYUV(ID3D11Device* device) {
-    mDevice = device;
+RenderPipelineYUV::RenderPipelineYUV(ID3D11Device* device)
+    : mDevice(device) {
     mDevice->GetImmediateContext(&mImmediateContext);
 }
 
 void RenderPipelineYUV::Initialize(
-    std::vector<ID3D11Texture2D*> inputTextures,
+    ID3D11Texture2D* inputTexture,
     ID3D11VertexShader* quadVertexShader,
-    ID3D11PixelShader* pixelShader,
+    std::vector<uint8_t>& lumaCSO,
+    std::vector<uint8_t>& statsCSO,
+    std::vector<uint8_t>& chromaCSO,
     ID3D11Texture2D* renderTarget,
     ID3D11Buffer* shaderBuffer
 ) {
-    mInputTextureViews.clear();
-    for (auto tex : inputTextures) {
-        ID3D11ShaderResourceView* resourceView;
-        OK_OR_THROW(
-            mDevice->CreateShaderResourceView(tex, nullptr, &resourceView),
-            "Failed to create input texture resosurce view."
-        );
-        mInputTextureViews.push_back(resourceView);
-    }
-
-    D3D11_TEXTURE2D_DESC renderTargetDesc;
-    renderTarget->GetDesc(&renderTargetDesc);
-
-    DXGI_FORMAT uvFormat = renderTargetDesc.Format == DXGI_FORMAT_NV12 ? DXGI_FORMAT_R8G8_UNORM
-                                                                       : DXGI_FORMAT_R16G16_UNORM;
-    DXGI_FORMAT yFormat = renderTargetDesc.Format == DXGI_FORMAT_NV12 ? DXGI_FORMAT_R8_UNORM
-                                                                      : DXGI_FORMAT_R16_UNORM;
-
-    // Create SRV for luminance (Y) plane
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDescY = {};
-    srvDescY.Format = yFormat;
-    srvDescY.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    srvDescY.Texture2D.MostDetailedMip = 0;
-    srvDescY.Texture2D.MipLevels = 1;
-    ID3D11ShaderResourceView* pSRVY;
     OK_OR_THROW(
-        mDevice->CreateShaderResourceView(renderTarget, &srvDescY, &mRenderTargetResourceViewY),
-        "Failed to create render target resosurce view."
+        mDevice->CreateShaderResourceView(inputTexture, nullptr, &mInputTextureView),
+        "Failed to create YUV input view."
     );
 
-    // Create SRV for chrominance (UV) planes
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDescUV = {};
-    srvDescUV.Format = uvFormat;
-    srvDescUV.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    srvDescUV.Texture2D.MostDetailedMip = 0;
-    srvDescUV.Texture2D.MipLevels = 1;
-    ID3D11ShaderResourceView* pSRVUV;
+    D3D11_TEXTURE2D_DESC desc;
+    renderTarget->GetDesc(&desc);
+    const bool tenBit = desc.Format == DXGI_FORMAT_P010;
+    D3D11_RENDER_TARGET_VIEW_DESC view = { };
+    view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    view.Format = tenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     OK_OR_THROW(
-        mDevice->CreateShaderResourceView(renderTarget, &srvDescUV, &mRenderTargetResourceViewUV),
-        "Failed to create render target resosurce view."
+        mDevice->CreateRenderTargetView(renderTarget, &view, &mRenderTargetViewY),
+        "Failed to create luma render target."
+    );
+    view.Format = tenBit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+    OK_OR_THROW(
+        mDevice->CreateRenderTargetView(renderTarget, &view, &mRenderTargetViewUV),
+        "Failed to create chroma render target."
     );
 
-    // Create luminance (Y) render target view
-    D3D11_RENDER_TARGET_VIEW_DESC rtvDescLuminance = {};
-    rtvDescLuminance.Format = yFormat;
-    rtvDescLuminance.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    rtvDescLuminance.Texture2D.MipSlice = 0;
-    ID3D11RenderTargetView* pRTVLuminance;
+    mViewportY = { 0, 0, (float)desc.Width, (float)desc.Height, 0, 1 };
+    mViewportUV = { 0, 0, desc.Width * 0.5f, desc.Height * 0.5f, 0, 1 };
+
+    D3D11_BLEND_DESC blend = { };
+    blend.RenderTarget[0].BlendEnable = FALSE;
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     OK_OR_THROW(
-        mDevice->CreateRenderTargetView(renderTarget, &rtvDescLuminance, &mRenderTargetViewY),
-        "Failed to create ID3D11RenderTargetView."
+        mDevice->CreateBlendState(&blend, &mBlendState), "Failed to create YUV blend state."
     );
-
-    // Create chrominance (UV) render target view
-    D3D11_RENDER_TARGET_VIEW_DESC rtvDescChrominance = {};
-    rtvDescChrominance.Format = uvFormat;
-    rtvDescChrominance.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    rtvDescChrominance.Texture2D.MipSlice = 0;
-    ID3D11RenderTargetView* pRTVChrominance;
-    OK_OR_THROW(
-        mDevice->CreateRenderTargetView(renderTarget, &rtvDescChrominance, &mRenderTargetViewUV),
-        "Failed to create ID3D11RenderTargetView."
-    );
-
-    mViewportY.Width = (FLOAT)renderTargetDesc.Width;
-    mViewportY.Height = (FLOAT)renderTargetDesc.Height;
-    mViewportY.MinDepth = 0.0f;
-    mViewportY.MaxDepth = 1.0f;
-    mViewportY.TopLeftX = 0.0f;
-    mViewportY.TopLeftY = 0.0f;
-
-    mViewportUV.Width = (FLOAT)renderTargetDesc.Width;
-    mViewportUV.Height = (FLOAT)renderTargetDesc.Height;
-    mViewportUV.MinDepth = 0.0f;
-    mViewportUV.MaxDepth = 1.0f;
-    mViewportUV.TopLeftX = 0.0f;
-    mViewportUV.TopLeftY = 0.0f;
-
-    mGenerateMipmaps = renderTargetDesc.MipLevels != 1;
 
     mShaderBuffer = shaderBuffer;
     mVertexShader = quadVertexShader;
-    mPixelShader = pixelShader;
+    mLumaShader.Attach(CreatePixelShader(mDevice.Get(), lumaCSO));
+    mChromaShader.Attach(CreatePixelShader(mDevice.Get(), chromaCSO));
+    if (!statsCSO.empty()) {
+        mStatsShader.Attach(CreatePixelShader(mDevice.Get(), statsCSO));
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> stats;
+        stats.Attach(CreateTexture(
+            mDevice.Get(), desc.Width / 2, desc.Height / 2, DXGI_FORMAT_R16G16B16A16_FLOAT
+        ));
+        OK_OR_THROW(
+            mDevice->CreateRenderTargetView(stats.Get(), nullptr, &mStatsTarget),
+            "Failed to create chroma statistics target."
+        );
+        OK_OR_THROW(
+            mDevice->CreateShaderResourceView(stats.Get(), nullptr, &mStatsView),
+            "Failed to create chroma statistics view."
+        );
+    }
 }
 
-void RenderPipelineYUV::Initialize(
-    std::vector<ID3D11Texture2D*> inputTextures,
-    ID3D11VertexShader* quadVertexShader,
-    std::vector<uint8_t>& pixelShaderCSO,
-    ID3D11Texture2D* renderTarget,
-    ID3D11Buffer* shaderBuffer
-) {
-    auto pixelShader = CreatePixelShader(mDevice.Get(), pixelShaderCSO);
-    Initialize(inputTextures, quadVertexShader, pixelShader, renderTarget, shaderBuffer);
-}
-
-void RenderPipelineYUV::Render(ID3D11DeviceContext* otherContext) {
-    ID3D11DeviceContext* context = otherContext != nullptr ? otherContext : mImmediateContext.Get();
-
-    ID3D11RenderTargetView* aRenderTargets[]
-        = { mRenderTargetViewY.Get(), mRenderTargetViewUV.Get() };
-    D3D11_VIEWPORT aViewports[] = { mViewportY, mViewportUV };
-
-    ID3D11RenderTargetView* aRenderTargetsHack[] = { mRenderTargetViewY.Get() };
-    D3D11_VIEWPORT aViewportsHack[] = { mViewportY };
-
-    context->OMSetRenderTargets(2, aRenderTargets, nullptr);
-    context->RSSetViewports(2, aViewports);
-
-    if (mShaderBuffer != nullptr) {
-        context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
-    }
-
-    std::vector<ID3D11ShaderResourceView*> inputTextureViewPtrs;
-    for (auto texView : mInputTextureViews) {
-        inputTextureViewPtrs.push_back(texView.Get());
-    }
-    context->PSSetShaderResources(0, (UINT)mInputTextureViews.size(), &inputTextureViewPtrs[0]);
-
-    context->VSSetShader(mVertexShader.Get(), nullptr, 0);
-    context->PSSetShader(mPixelShader.Get(), nullptr, 0);
-
+void RenderPipelineYUV::Render() {
+    auto* context = mImmediateContext.Get();
+    context->OMSetBlendState(mBlendState.Get(), nullptr, 0xffffffff);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    context->Draw(4, 0);
+    context->VSSetShader(mVertexShader.Get(), nullptr, 0);
+    auto draw = [&](const D3D11_VIEWPORT& viewport,
+                    ID3D11RenderTargetView* target,
+                    ID3D11PixelShader* shader,
+                    ID3D11ShaderResourceView* stats = nullptr) {
+        // Release the previous target before binding it as a shader input.
+        context->OMSetRenderTargets(1, &target, nullptr);
+        ID3D11ShaderResourceView* inputs[] = { mInputTextureView.Get(), stats };
+        context->PSSetShaderResources(0, 2, inputs);
+        context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
+        context->RSSetViewports(1, &viewport);
+        context->PSSetShader(shader, nullptr, 0);
+        context->Draw(4, 0);
+    };
 
-    // HACK: Whyyyyyy does the Y channel only render the top-left corner
-    // with both render targets enabled????
-    context->OMSetRenderTargets(1, aRenderTargetsHack, nullptr);
-    context->RSSetViewports(1, aViewportsHack);
-
-    context->Draw(4, 0);
-
-    if (mGenerateMipmaps) {
-        context->GenerateMips(mRenderTargetResourceViewY.Get());
-        context->GenerateMips(mRenderTargetResourceViewUV.Get());
+    draw(mViewportY, mRenderTargetViewY.Get(), mLumaShader.Get());
+    if (mStatsShader) {
+        draw(mViewportUV, mStatsTarget.Get(), mStatsShader.Get());
     }
+    draw(mViewportUV, mRenderTargetViewUV.Get(), mChromaShader.Get(), mStatsView.Get());
+    ID3D11ShaderResourceView* empty[2] = { };
+    context->PSSetShaderResources(0, 2, empty);
 }
 
 }

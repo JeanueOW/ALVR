@@ -20,7 +20,7 @@ void RenderPipeline::Initialize(
 ) {
     mInputTextureViews.clear();
     for (auto tex : inputTextures) {
-        ID3D11ShaderResourceView* resourceView;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resourceView;
         OK_OR_THROW(
             mDevice->CreateShaderResourceView(tex, nullptr, &resourceView),
             "Failed to create input texture resosurce view."
@@ -81,11 +81,12 @@ void RenderPipeline::Initialize(
     bool enableAlphaBlend,
     bool overrideAlpha
 ) {
-    auto pixelShader = CreatePixelShader(mDevice.Get(), pixelShaderCSO);
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> pixelShader;
+    pixelShader.Attach(CreatePixelShader(mDevice.Get(), pixelShaderCSO));
     Initialize(
         inputTextures,
         quadVertexShader,
-        pixelShader,
+        pixelShader.Get(),
         renderTarget,
         shaderBuffer,
         enableAlphaBlend,

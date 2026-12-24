@@ -129,6 +129,14 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
     ))]
     #[schema(flag = "steamvr-restart")]
     pub adaptive_quantization_mode: NvencAdaptiveQuantizationMode,
+    #[schema(strings(
+        display_name = "Center quality bias",
+        help = "Spends more bits on the center of the view and fewer on the foveated edges. This value lowers the center QP and raises the edge QP by the same number of steps. Set to 0 to disable. Requires H.264 on Windows with foveated encoding enabled."
+    ))]
+    #[schema(gui(slider(min = 0, max = 6, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    pub center_quality_bias: u32,
     #[schema(flag = "steamvr-restart")]
     pub low_delay_key_frame_scale: i64,
     #[schema(flag = "steamvr-restart")]
@@ -664,6 +672,19 @@ pub struct ClientsidePostProcessingConfig {
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[schema(collapsible)]
+pub struct StreamReconstructionConfig {
+    #[schema(strings(
+        help = "Reads decoded video without the driver's color conversion and uses brightness detail to reconstruct color edges without sharpening. Quest 3 only. Falls back automatically if unsupported."
+    ))]
+    pub precise_chroma: bool,
+    #[schema(strings(
+        help = "Uses bicubic instead of bilinear filtering to expand the foveated edges. Leaves the center unchanged. Adds a small headset GPU cost. Quest 3 only."
+    ))]
+    pub bicubic_foveation: bool,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct UpscalingConfig {
     #[schema(strings(
         help = "Improves visual quality by using the edge direction to upscale at a slight performance loss"
@@ -767,6 +788,9 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     ))]
     #[schema(flag = "real-time")]
     pub clientside_post_processing: Switch<ClientsidePostProcessingConfig>,
+
+    #[schema(strings(display_name = "Client-side reconstruction"))]
+    pub stream_reconstruction: StreamReconstructionConfig,
 
     #[schema(strings(help = "Snapdragon Game Super Resolution client-side upscaling"))]
     pub upscaling: Switch<UpscalingConfig>,
@@ -1720,6 +1744,11 @@ pub fn session_settings_default() -> SettingsDefault {
                     },
                 },
             },
+            stream_reconstruction: StreamReconstructionConfigDefault {
+                gui_collapsed: true,
+                precise_chroma: true,
+                bicubic_foveation: true,
+            },
             upscaling: SwitchDefault {
                 enabled: false,
                 content: UpscalingConfigDefault {
@@ -1828,6 +1857,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     adaptive_quantization_mode: NvencAdaptiveQuantizationModeDefault {
                         variant: NvencAdaptiveQuantizationModeDefaultVariant::Spatial,
                     },
+                    center_quality_bias: 2,
                     low_delay_key_frame_scale: -1,
                     refresh_rate: -1,
                     enable_intra_refresh: false,

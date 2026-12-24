@@ -14,7 +14,9 @@ use alvr_common::{
     glam::{UVec2, Vec2},
     parking_lot::RwLock,
 };
-use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
+use alvr_graphics::{
+    GraphicsContext, StreamReconstructionOptions, StreamRenderer, StreamViewParams,
+};
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
@@ -42,6 +44,7 @@ pub struct ParsedStreamConfig {
     pub clientside_foveation_config: Option<ClientsideFoveationConfig>,
     pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
     pub upscaling: Option<UpscalingConfig>,
+    pub reconstruction: StreamReconstructionOptions,
     pub force_software_decoder: bool,
     pub max_buffering_frames: f32,
     pub buffering_history_weight: f32,
@@ -51,6 +54,7 @@ pub struct ParsedStreamConfig {
 
 impl ParsedStreamConfig {
     pub fn new(config: &ClientStreamConfig) -> Self {
+        let reconstruction = &config.settings.video.stream_reconstruction;
         Self {
             view_resolution: config.negotiated_config.view_resolution,
             refresh_rate_hint: config.negotiated_config.refresh_rate_hint,
@@ -71,6 +75,14 @@ impl ParsedStreamConfig {
                 .as_option()
                 .cloned(),
             upscaling: config.settings.video.upscaling.as_option().cloned(),
+            reconstruction: StreamReconstructionOptions {
+                precise_chroma: reconstruction.precise_chroma,
+                bicubic_foveation: reconstruction.bicubic_foveation,
+                use_10bit_encoder: config
+                    .negotiated_config
+                    .ext()
+                    .is_ok_and(|ext| ext.use_10bit_encoder),
+            },
             force_software_decoder: config.settings.video.force_software_decoder,
             max_buffering_frames: config.settings.video.max_buffering_frames,
             buffering_history_weight: config.settings.video.buffering_history_weight,
@@ -161,6 +173,14 @@ impl StreamContext {
             ),
         ];
 
+        let mut reconstruction = config.reconstruction;
+        if !matches!(core_ctx.platform(), Platform::Quest3 | Platform::Quest3S) {
+            reconstruction = StreamReconstructionOptions::default();
+        } else if reconstruction.precise_chroma && config.enable_hdr {
+            alvr_common::warn!("Precise chroma disabled: HDR stream");
+            reconstruction.precise_chroma = false;
+        }
+
         let renderer = StreamRenderer::new(
             gfx_ctx,
             config.view_resolution,
@@ -188,6 +208,7 @@ impl StreamContext {
             core_ctx.platform() != Platform::SamsungGalaxyXR && !config.enable_hdr,
             config.encoding_gamma,
             config.upscaling.clone(),
+            reconstruction,
         );
 
         {

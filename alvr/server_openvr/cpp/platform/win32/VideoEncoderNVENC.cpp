@@ -1,17 +1,24 @@
 #include "VideoEncoderNVENC.h"
+#include "FoveationQpMap.h"
 #include "NvCodecUtils.h"
 
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
 
-VideoEncoderNVENC::VideoEncoderNVENC(std::shared_ptr<CD3DRender> pD3DRender, int width, int height)
+VideoEncoderNVENC::VideoEncoderNVENC(
+    std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<FrameRender> frameRender
+)
     : m_pD3DRender(pD3DRender)
+    , m_frameRender(frameRender)
+    , m_centerQualityBias(0)
     , m_codec(Settings_Instance()->m_codec)
     , m_refreshRate(Settings_Instance()->m_refreshRate)
-    , m_renderWidth(width)
-    , m_renderHeight(height)
-    , m_bitrateInMBits(30) { }
+    , m_bitrateInMBits(30) {
+    if (m_codec == ALVR_CODEC_H264 && Settings_Instance()->m_enableFoveatedEncoding) {
+        m_centerQualityBias = Settings_Instance()->m_nvencCenterQualityBias;
+    }
+}
 
 VideoEncoderNVENC::~VideoEncoderNVENC() { }
 
@@ -20,12 +27,24 @@ void VideoEncoderNVENC::Initialize() {
     // Initialize Encoder
     //
 
-    NV_ENC_BUFFER_FORMAT format
-        = Settings_Instance()->m_enableHdr ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_ABGR;
-
-    if (Settings_Instance()->m_use10bitEncoder) {
-        format = Settings_Instance()->m_enableHdr ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT
-                                                  : NV_ENC_BUFFER_FORMAT_ABGR10;
+    D3D11_TEXTURE2D_DESC desc;
+    m_frameRender->GetTexture()->GetDesc(&desc);
+    m_renderWidth = desc.Width;
+    m_renderHeight = desc.Height;
+    NV_ENC_BUFFER_FORMAT format;
+    switch (desc.Format) {
+    case DXGI_FORMAT_NV12:
+        format = NV_ENC_BUFFER_FORMAT_NV12;
+        break;
+    case DXGI_FORMAT_P010:
+        format = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+        break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+        format = NV_ENC_BUFFER_FORMAT_ABGR;
+        break;
+    default:
+        throw MakeException("Unsupported NVENC input format %d", desc.Format);
     }
 
     Debug(
@@ -125,6 +144,17 @@ void VideoEncoderNVENC::Transmit(
     if (insertIDR) {
         Debug("Inserting IDR frame.\n");
         picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+    }
+    if (m_centerQualityBias) {
+        // WaitForEncode keeps the texture and its uploaded centers together until Transmit returns.
+        const auto& foveation = m_frameRender->GetFoveationParams();
+        const auto& shifts = foveation.centerShifts;
+        if (m_qpDeltaMap.empty() || memcmp(m_lastCenterShifts, shifts, sizeof(shifts)) != 0) {
+            m_qpDeltaMap = BuildFoveationQpMap(foveation, m_centerQualityBias);
+            memcpy(m_lastCenterShifts, shifts, sizeof(shifts));
+        }
+        picParams.qpDeltaMap = m_qpDeltaMap.data();
+        picParams.qpDeltaMapSize = static_cast<uint32_t>(m_qpDeltaMap.size());
     }
     m_NvNecoder->EncodeFrame(vPacket, &picParams);
 
@@ -242,6 +272,9 @@ void VideoEncoderNVENC::FillEncodeConfig(
 
     switch (m_codec) {
     case ALVR_CODEC_H264: {
+        // Each chroma sample covers four pixels, making quantization errors more visible.
+        encodeConfig.rcParams.cbQPIndexOffset = -2;
+        encodeConfig.rcParams.crQPIndexOffset = -2;
         auto& config = encodeConfig.encodeCodecConfig.h264Config;
         config.repeatSPSPPS = 1;
         config.enableIntraRefresh = Settings_Instance()->m_nvencEnableIntraRefresh;
@@ -381,6 +414,9 @@ void VideoEncoderNVENC::FillEncodeConfig(
     encodeConfig.rcParams.multiPass
         = static_cast<NV_ENC_MULTI_PASS>(Settings_Instance()->m_nvencMultiPass);
     encodeConfig.rcParams.lowDelayKeyFrameScale = 1;
+    if (m_centerQualityBias) {
+        encodeConfig.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
+    }
 
     if (Settings_Instance()->m_nvencLowDelayKeyFrameScale != -1) {
         encodeConfig.rcParams.lowDelayKeyFrameScale

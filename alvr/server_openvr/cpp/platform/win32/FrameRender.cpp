@@ -11,29 +11,6 @@ static const DirectX::XMFLOAT4X4 _identityMat = DirectX::XMFLOAT4X4(
     1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f
 );
 
-static DirectX::XMMATRIX HmdMatrix_AsDxMat(const vr::HmdMatrix34_t& m) {
-    // I think the negative Y basis is a handedness thing?
-    DirectX::XMFLOAT4X4 f = DirectX::XMFLOAT4X4(
-        m.m[0][0],
-        m.m[1][0],
-        m.m[2][0],
-        0.0f,
-        -m.m[0][1],
-        -m.m[1][1],
-        -m.m[2][1],
-        0.0f,
-        m.m[0][2],
-        m.m[1][2],
-        m.m[2][2],
-        0.0f,
-        m.m[0][3],
-        m.m[1][3],
-        m.m[2][3],
-        1.0f
-    );
-    return DirectX::XMLoadFloat4x4(&f);
-}
-
 static DirectX::XMMATRIX HmdMatrix_AsDxMatOrientOnly(vr::HmdMatrix34_t& m) {
     // I think the negative Y basis is a handedness thing?
     DirectX::XMFLOAT4X4 f = DirectX::XMFLOAT4X4(
@@ -57,33 +34,9 @@ static DirectX::XMMATRIX HmdMatrix_AsDxMatOrientOnly(vr::HmdMatrix34_t& m) {
     return DirectX::XMLoadFloat4x4(&f);
 }
 
-static DirectX::XMMATRIX HmdMatrix_AsDxMatPosOnly(const vr::HmdMatrix34_t& m) {
-    DirectX::XMFLOAT4X4 f = DirectX::XMFLOAT4X4(
-        1.0f,
-        0.0f,
-        0.0f,
-        0.0f,
-        0.0f,
-        1.0f,
-        0.0f,
-        0.0f,
-        0.0f,
-        0.0f,
-        1.0f,
-        0.0f,
-        m.m[0][3],
-        m.m[1][3],
-        m.m[2][3],
-        1.0f
-    );
-    return DirectX::XMLoadFloat4x4(&f);
-}
-
-FrameRender::FrameRender(std::shared_ptr<CD3DRender> pD3DRender)
-    : m_pD3DRender(pD3DRender) {
-    // Set safe defaults for tangents and eye-to-HMD
-    HmdMatrix_SetIdentity(&m_eyeToHead[0]);
-    HmdMatrix_SetIdentity(&m_eyeToHead[1]);
+FrameRender::FrameRender(std::shared_ptr<CD3DRender> pD3DRender, bool outputYuv)
+    : m_pD3DRender(pD3DRender)
+    , m_outputYuv(outputYuv || Settings_Instance()->m_enableHdr) {
     m_viewProj[0] = { -1.0f, 1.0f, 1.0f, -1.0f };
     m_viewProj[1] = { -1.0f, 1.0f, 1.0f, -1.0f };
 
@@ -258,7 +211,7 @@ bool FrameRender::Startup() {
     };
     FrameRenderBuffer frameRenderStruct
         = { (float)(1.0 / Settings_Instance()->m_encodingGamma), 0.0f, 0.0f, 0.0f };
-    m_pFrameRenderCBuffer = CreateBuffer(m_pD3DRender->GetDevice(), frameRenderStruct);
+    m_pFrameRenderCBuffer.Attach(CreateBuffer(m_pD3DRender->GetDevice(), frameRenderStruct));
 
     //
     // Create vertex buffer
@@ -389,22 +342,24 @@ bool FrameRender::Startup() {
     std::vector<uint8_t> quadShaderCSO(
         QUAD_SHADER_CSO_PTR, QUAD_SHADER_CSO_PTR + QUAD_SHADER_CSO_LEN
     );
-    ComPtr<ID3D11VertexShader> quadVertexShader
-        = CreateVertexShader(m_pD3DRender->GetDevice(), quadShaderCSO);
+    ComPtr<ID3D11VertexShader> quadVertexShader;
+    quadVertexShader.Attach(CreateVertexShader(m_pD3DRender->GetDevice(), quadShaderCSO));
 
+    enableFFE = Settings_Instance()->m_enableFoveatedEncoding;
     enableColorCorrection = Settings_Instance()->m_enableColorCorrection;
     if (enableColorCorrection) {
         std::vector<uint8_t> colorCorrectionShaderCSO(
             COLOR_CORRECTION_CSO_PTR, COLOR_CORRECTION_CSO_PTR + COLOR_CORRECTION_CSO_LEN
         );
 
-        ComPtr<ID3D11Texture2D> colorCorrectedTexture = CreateTexture(
+        ComPtr<ID3D11Texture2D> colorCorrectedTexture;
+        colorCorrectedTexture.Attach(CreateTexture(
             m_pD3DRender->GetDevice(),
             Settings_Instance()->m_renderWidth,
             Settings_Instance()->m_renderHeight,
-            Settings_Instance()->m_enableHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT
-                                             : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        );
+            enableFFE || m_outputYuv ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                     : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        ));
 
         struct ColorCorrection {
             float renderWidth;
@@ -422,8 +377,10 @@ bool FrameRender::Startup() {
             Settings_Instance()->m_saturation + 1.f,   Settings_Instance()->m_gamma,
             Settings_Instance()->m_sharpening
         };
-        ComPtr<ID3D11Buffer> colorCorrectionBuffer
-            = CreateBuffer(m_pD3DRender->GetDevice(), colorCorrectionStruct);
+        ComPtr<ID3D11Buffer> colorCorrectionBuffer;
+        colorCorrectionBuffer.Attach(
+            CreateBuffer(m_pD3DRender->GetDevice(), colorCorrectionStruct)
+        );
 
         m_colorCorrectionPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
         m_colorCorrectionPipeline->Initialize(
@@ -437,97 +394,63 @@ bool FrameRender::Startup() {
         m_pStagingTexture = colorCorrectedTexture;
     }
 
-    enableFFE = Settings_Instance()->m_enableFoveatedEncoding;
     if (enableFFE) {
         m_ffr = std::make_unique<FFR>(m_pD3DRender->GetDevice());
-        m_ffr->Initialize(m_pStagingTexture.Get());
+        m_ffr->Initialize(m_pStagingTexture.Get(), m_outputYuv);
 
         m_pStagingTexture = m_ffr->GetOutputTexture();
     }
 
-    if (Settings_Instance()->m_enableHdr) {
-        std::vector<uint8_t> yuv420ShaderCSO(
-            RGBTOYUV420_CSO_PTR, RGBTOYUV420_CSO_PTR + RGBTOYUV420_CSO_LEN
+    if (m_outputYuv) {
+        std::vector<uint8_t> lumaCSO(
+            RGBTOYUV420_Y_CSO_PTR, RGBTOYUV420_Y_CSO_PTR + RGBTOYUV420_Y_CSO_LEN
         );
+        const auto* settings = Settings_Instance();
+        std::vector<uint8_t> statsCSO;
+        std::vector<uint8_t> chromaCSO;
+        if (settings->m_enableHdr) {
+            chromaCSO.assign(
+                RGBTOYUV420_UV_CSO_PTR, RGBTOYUV420_UV_CSO_PTR + RGBTOYUV420_UV_CSO_LEN
+            );
+        } else {
+            statsCSO.assign(
+                RGBTOYUV420_STATS_CSO_PTR, RGBTOYUV420_STATS_CSO_PTR + RGBTOYUV420_STATS_CSO_LEN
+            );
+            chromaCSO.assign(
+                RGBTOYUV420_REFINE_CSO_PTR, RGBTOYUV420_REFINE_CSO_PTR + RGBTOYUV420_REFINE_CSO_LEN
+            );
+        }
         uint32_t texWidth, texHeight;
         GetEncodingResolution(&texWidth, &texHeight);
 
-        ComPtr<ID3D11Texture2D> yuvTexture = CreateTexture(
+        ComPtr<ID3D11Texture2D> yuvTexture;
+        yuvTexture.Attach(CreateTexture(
             m_pD3DRender->GetDevice(),
             texWidth,
             texHeight,
-            Settings_Instance()->m_use10bitEncoder ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12
-        );
+            settings->m_use10bitEncoder ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12
+        ));
 
         struct YUVParams {
-            float offset[4];
-            float yCoeff[4];
-            float uCoeff[4];
-            float vCoeff[4];
-
-            float renderWidth;
-            float renderHeight;
-            float _padding0;
-            float _padding1;
+            uint32_t encodeSrgb;
+            uint32_t tenBit;
+            uint32_t hdr;
+            uint32_t padding;
         };
-
-        // Bless this page for ending my stint of plugging in random values
-        // from other projects:
-        // https://kdashg.github.io/misc/colors/from-coeffs.html
-        YUVParams paramStruct_bt2020_8bit_full
-            = { { 0.0000000f, 0.5019608f, 0.5019608f, 0.0f }, // offset
-                { 0.2627000f, 0.6780000f, 0.0593000f, 0.0f }, // yCoeff
-                { -0.1390825f, -0.3589567f, 0.4980392f, 0.0f }, // uCoeff
-                { 0.4980392f, -0.4579826f, -0.0400566f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams paramStruct_bt2020_10bit_full
-            = { { 0.0000000f, 0.5004888f, 0.5004888f, 0.0f }, // offset
-                { 0.2627000f, 0.6780000f, 0.0593000f, 0.0f }, // yCoeff
-                { -0.1394936f, -0.3600177f, 0.4995112f, 0.0f }, // uCoeff
-                { 0.4995112f, -0.4593363f, -0.0401750f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams paramStruct_bt2020_8bit_limited
-            = { { 0.0627451f, 0.5019608f, 0.5019608f, 0.0f }, // offset
-                { 0.2256129f, 0.5822824f, 0.0509282f, 0.0f }, // yCoeff
-                { -0.1226554f, -0.3165603f, 0.4392157f, 0.0f }, // uCoeff
-                { 0.4392157f, -0.4038902f, -0.0353255f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams paramStruct_bt2020_10bit_limited
-            = { { 0.0625611f, 0.5004888f, 0.5004888f, 0.0f }, // offset
-                { 0.2249513f, 0.5805748f, 0.0507789f, 0.0f }, // yCoeff
-                { -0.1222957f, -0.3156319f, 0.4379277f, 0.0f }, // uCoeff
-                { 0.4379277f, -0.4027058f, -0.0352219f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams& paramStruct = paramStruct_bt2020_8bit_full;
-        if (Settings_Instance()->m_use10bitEncoder) {
-            paramStruct = paramStruct_bt2020_10bit_full;
-        } else {
-            paramStruct = paramStruct_bt2020_8bit_full;
-        }
-
-        ComPtr<ID3D11Buffer> paramBuffer = CreateBuffer(m_pD3DRender->GetDevice(), paramStruct);
+        YUVParams params = { !enableFFE && !settings->m_enableHdr,
+                             settings->m_use10bitEncoder,
+                             settings->m_enableHdr,
+                             0 };
+        ComPtr<ID3D11Buffer> paramBuffer;
+        paramBuffer.Attach(CreateBuffer(m_pD3DRender->GetDevice(), params));
 
         m_yuvPipeline = std::make_unique<RenderPipelineYUV>(m_pD3DRender->GetDevice());
         m_yuvPipeline->Initialize(
-            { m_pStagingTexture.Get() },
+            m_pStagingTexture.Get(),
             quadVertexShader.Get(),
-            yuv420ShaderCSO,
+            lumaCSO,
+            statsCSO,
+            chromaCSO,
             yuvTexture.Get(),
             paramBuffer.Get()
         );
@@ -540,16 +463,9 @@ bool FrameRender::Startup() {
     return true;
 }
 
-void FrameRender::SetViewParams(
-    vr::HmdRect2_t projLeft,
-    vr::HmdMatrix34_t eyeToHeadLeft,
-    vr::HmdRect2_t projRight,
-    vr::HmdMatrix34_t eyeToHeadRight
-) {
+void FrameRender::SetViewParams(vr::HmdRect2_t projLeft, vr::HmdRect2_t projRight) {
     m_viewProj[0] = projLeft;
-    m_eyeToHead[0] = eyeToHeadLeft;
     m_viewProj[1] = projRight;
-    m_eyeToHead[1] = eyeToHeadRight;
 }
 
 bool FrameRender::RenderFrame(
@@ -579,7 +495,7 @@ bool FrameRender::RenderFrame(
         layerCount++;
     }
 
-    // Set up our projection, HMD, and HMD-to-eye transforms once
+    // Set up the projections and target orientation once.
     const auto nearZ = 0.001f;
     const auto farZ = 1.0f;
     DirectX::XMMATRIX projectionMatL = DirectX::XMMatrixPerspectiveOffCenterRH(
@@ -598,12 +514,7 @@ bool FrameRender::RenderFrame(
         nearZ,
         farZ
     );
-    DirectX::XMMATRIX hmdToEyeMatL
-        = DirectX::XMMatrixInverse(nullptr, HmdMatrix_AsDxMatPosOnly(m_eyeToHead[0]));
-    DirectX::XMMATRIX hmdToEyeMatR
-        = DirectX::XMMatrixInverse(nullptr, HmdMatrix_AsDxMatPosOnly(m_eyeToHead[1]));
-    DirectX::XMMATRIX hmdPoseForTargetTs
-        = HmdMatrix_AsDxMatOrientOnly(poses[0]); // Set to HmdMatrix_AsDxMat to debug the rendering
+    DirectX::XMMATRIX hmdPoseForTargetTs = HmdMatrix_AsDxMatOrientOnly(poses[0]);
 
     // I think the negative Y basis is a handedness thing?
     DirectX::XMMATRIX identityMat = DirectX::XMLoadFloat4x4(&_identityMat);
@@ -708,8 +619,10 @@ bool FrameRender::RenderFrame(
         DirectX::XMMATRIX viewMatDiff
             = DirectX::XMMatrixInverse(nullptr, hmdPoseForTargetTs * framePoseInv);
 
-        DirectX::XMMATRIX transformMatL = viewMatDiff * hmdToEyeMatL * projectionMatL;
-        DirectX::XMMATRIX transformMatR = viewMatDiff * hmdToEyeMatR * projectionMatR;
+        // Each layer already includes its eye offset. Reproject only the rotation to avoid
+        // shifting the image by a fraction of a texel even when the poses match.
+        DirectX::XMMATRIX transformMatL = viewMatDiff * projectionMatL;
+        DirectX::XMMATRIX transformMatR = viewMatDiff * projectionMatR;
 
         if (i == recenterLayer) {
             transformMatL = identityMat;
@@ -870,10 +783,10 @@ bool FrameRender::RenderFrame(
     }
 
     if (enableFFE) {
-        m_ffr->Render(targetTimestampNs);
+        m_foveationParams = m_ffr->Render(targetTimestampNs);
     }
 
-    if (Settings_Instance()->m_enableHdr) {
+    if (m_yuvPipeline) {
         m_yuvPipeline->Render();
     }
 

@@ -1,7 +1,9 @@
 use super::{GraphicsContext, MAX_IMMEDIATE_SIZE, staging::StagingRenderer};
 use alvr_common::{
     AlvrFoveatedEncodingParams, ViewParams,
+    anyhow::{Result, bail},
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
+    info, warn,
 };
 use alvr_session::{PassthroughMode, UpscalingConfig};
 use std::{cell::Cell, ffi::c_void, iter, mem, rc::Rc};
@@ -12,8 +14,8 @@ use wgpu::{
     PipelineCompilationOptions, PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology,
     RenderPass, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
     RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderStages, StoreOp,
-    TextureSampleType, TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
-    include_wgsl,
+    TextureFormat, TextureSampleType, TextureView, TextureViewDescriptor, TextureViewDimension,
+    VertexState, include_wgsl,
 };
 
 const FLOAT_SIZE: u32 = mem::size_of::<f32>() as u32;
@@ -37,6 +39,13 @@ const _: () = assert!(
     "Immediate size exceeds the maximum size"
 );
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamReconstructionOptions {
+    pub precise_chroma: bool,
+    pub bicubic_foveation: bool,
+    pub use_10bit_encoder: bool,
+}
+
 pub struct StreamViewParams {
     pub swapchain_index: u32,
     pub input_view_params: ViewParams,
@@ -59,9 +68,33 @@ pub struct StreamRenderer {
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
 }
 
+fn try_create_gpu_resource<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Result<T> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let resource = create();
+    for scope in [memory, internal, validation] {
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            bail!("{error}");
+        }
+    }
+    Ok(resource)
+}
+
+fn staging_texture_gl(texture: &wgpu::Texture) -> Result<glow::Texture> {
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    unsafe {
+        if let Some(tex) = texture.as_hal::<wgpu::hal::api::Gles>()
+            && let wgpu::hal::gles::TextureInner::Texture { raw, .. } = tex.inner
+        {
+            return Ok(raw);
+        }
+    }
+    bail!("Missing GL texture for {:?} staging", texture.format())
+}
+
 impl StreamRenderer {
     #[expect(clippy::too_many_arguments)]
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), expect(unused))]
     pub fn new(
         context: Rc<GraphicsContext>,
         base_view_resolution: UVec2,
@@ -73,6 +106,7 @@ impl StreamRenderer {
         fix_limited_range: bool,
         encoding_gamma: f32,
         upscaling: Option<UpscalingConfig>,
+        reconstruction: StreamReconstructionOptions,
     ) -> Self {
         let device = &context.device;
 
@@ -133,6 +167,8 @@ impl StreamRenderer {
             };
 
         constants.push(("ENABLE_FFE", foveated_encoding.is_some().into()));
+        let mut bicubic_foveation =
+            reconstruction.bicubic_foveation && foveated_encoding.is_some() && upscaling.is_none();
 
         let foveation_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("stream foveation uniforms"),
@@ -165,45 +201,61 @@ impl StreamRenderer {
             ]);
         };
 
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: None,
-            // Note: Layout cannot be inferred because of a bug with push constants
-            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        let create_pipeline = |constants: &[(&str, f64)]| {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
                 label: None,
-                bind_group_layouts: &[Some(&bind_group_layout)],
-                immediate_size: IMMEDIATE_SIZE,
-            })),
-            vertex: VertexState {
-                module: &shader_module,
-                entry_point: None,
-                compilation_options: PipelineCompilationOptions {
-                    constants: &constants,
-                    zero_initialize_workgroup_memory: false,
+                // Note: Layout cannot be inferred because of a bug with push constants
+                layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&bind_group_layout)],
+                    immediate_size: IMMEDIATE_SIZE,
+                })),
+                vertex: VertexState {
+                    module: &shader_module,
+                    entry_point: None,
+                    compilation_options: PipelineCompilationOptions {
+                        constants,
+                        zero_initialize_workgroup_memory: false,
+                    },
+                    buffers: &[],
                 },
-                buffers: &[],
-            },
-            primitive: PrimitiveState {
-                topology: PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: &shader_module,
-                entry_point: None,
-                compilation_options: PipelineCompilationOptions {
-                    constants: &constants,
-                    zero_initialize_workgroup_memory: false,
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
                 },
-                targets: &[Some(ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(FragmentState {
+                    module: &shader_module,
+                    entry_point: None,
+                    compilation_options: PipelineCompilationOptions {
+                        constants,
+                        zero_initialize_workgroup_memory: false,
+                    },
+                    targets: &[Some(ColorTargetState {
+                        format: target_format,
+                        blend: None,
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let pipeline = if bicubic_foveation {
+            constants.push(("ENABLE_BICUBIC_FOVEATION", true.into()));
+            try_create_gpu_resource(device, || create_pipeline(&constants)).unwrap_or_else(
+                |error| {
+                    warn!("Bicubic foveation disabled: {error}");
+                    bicubic_foveation = false;
+                    constants.pop();
+                    create_pipeline(&constants)
+                },
+            )
+        } else {
+            create_pipeline(&constants)
+        };
 
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
@@ -211,11 +263,51 @@ impl StreamRenderer {
             ..Default::default()
         });
 
-        let mut view_objects = vec![];
-        let mut staging_textures_gl = vec![];
-        for target_swapchain in &swapchain_textures {
-            let staging_texture = super::create_texture(device, staging_resolution, target_format);
+        let create_staging = |format, precise_chroma| -> Result<_> {
+            let textures: [_; 2] = try_create_gpu_resource(device, || {
+                std::array::from_fn(|_| super::create_texture(device, staging_resolution, format))
+            })?;
+            let renderer = StagingRenderer::new(
+                Rc::clone(&context),
+                [
+                    staging_texture_gl(&textures[0])?,
+                    staging_texture_gl(&textures[1])?,
+                ],
+                staging_resolution,
+                fix_limited_range,
+                precise_chroma,
+                reconstruction.use_10bit_encoder,
+            )?;
+            Ok((textures, renderer))
+        };
 
+        let mut staging_format = if target_format == TextureFormat::Rgba16Float {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgb10a2Unorm
+        };
+        let mut precise_chroma = reconstruction.precise_chroma;
+        if precise_chroma && staging_format == TextureFormat::Rgba16Float {
+            warn!("Precise chroma disabled: HDR swapchain");
+            precise_chroma = false;
+        }
+        let (staging_textures, staging_renderer) = create_staging(staging_format, precise_chroma)
+            .or_else(|error| {
+                if staging_format == target_format {
+                    return Err(error);
+                }
+                warn!("RGB10_A2 staging unavailable, using original staging path: {error}");
+                staging_format = target_format;
+                create_staging(staging_format, false)
+            })
+            .unwrap();
+        info!(
+            "Stream reconstruction: precise_chroma={}, bicubic_foveation={bicubic_foveation}, staging={staging_format:?}",
+            staging_renderer.precise_chroma_enabled()
+        );
+
+        let mut view_objects = vec![];
+        for (target_swapchain, staging_texture) in swapchain_textures.iter().zip(staging_textures) {
             let bind_group = device.create_bind_group(&BindGroupDescriptor {
                 label: None,
                 layout: &bind_group_layout,
@@ -248,27 +340,7 @@ impl StreamRenderer {
                 bind_group,
                 render_target,
             });
-
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-            {
-                let staging_texture_gl = unsafe {
-                    let tex = staging_texture.as_hal::<wgpu::hal::api::Gles>();
-                    let wgpu::hal::gles::TextureInner::Texture { raw, .. } = tex.unwrap().inner
-                    else {
-                        panic!("invalid texture type");
-                    };
-                    raw
-                };
-                staging_textures_gl.push(staging_texture_gl);
-            }
         }
-
-        let staging_renderer = StagingRenderer::new(
-            Rc::clone(&context),
-            staging_textures_gl.try_into().unwrap(),
-            staging_resolution,
-            fix_limited_range,
-        );
 
         Self {
             context,

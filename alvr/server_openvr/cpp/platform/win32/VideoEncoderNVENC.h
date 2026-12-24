@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FrameRender.h"
 #include "NvEncoderD3D11.h"
 #include "VideoEncoder.h"
 #include "shared/d3drender.h"
@@ -10,11 +11,14 @@ enum AdaptiveQuantizationMode { SpatialAQ = 1, TemporalAQ = 2 };
 // Video encoder for NVIDIA NvEnc.
 class VideoEncoderNVENC : public VideoEncoder {
 public:
-    VideoEncoderNVENC(std::shared_ptr<CD3DRender> pD3DRender, int width, int height);
+    VideoEncoderNVENC(
+        std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<FrameRender> frameRender
+    );
     ~VideoEncoderNVENC();
 
     void Initialize();
     void Shutdown();
+    unsigned int GetCenterQualityBias() const { return m_centerQualityBias; }
 
     void Transmit(
         ID3D11Texture2D* pTexture,
@@ -36,6 +40,11 @@ private:
     std::shared_ptr<NvEncoder> m_NvNecoder;
 
     std::shared_ptr<CD3DRender> m_pD3DRender;
+
+    std::shared_ptr<FrameRender> m_frameRender;
+    unsigned int m_centerQualityBias;
+    float m_lastCenterShifts[2][2] = { };
+    std::vector<int8_t> m_qpDeltaMap;
 
     int m_codec;
     int m_refreshRate;

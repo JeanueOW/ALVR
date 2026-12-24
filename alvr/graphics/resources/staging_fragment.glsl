@@ -1,13 +1,9 @@
 #version 300 es
 #extension GL_OES_EGL_image_external_essl3 : enable
 
-precision mediump float;
+precision highp float;
 
-uniform samplerExternalOES tex;
-
-// Convert from limited colors to full
-const float LIMITED_MIN = 16.0 / 255.0;
-const float LIMITED_MAX = 235.0 / 255.0;
+uniform highp samplerExternalOES tex;
 
 in vec2 uv;
 out vec4 out_color;
@@ -15,7 +11,8 @@ out vec4 out_color;
 void main() {
     vec3 color = texture(tex, uv).rgb;
 #ifdef FIX_LIMITED_RANGE
-    color = LIMITED_MIN + ((LIMITED_MAX - LIMITED_MIN) * color);
+    float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    color = 16.0 / 255.0 + luma * (219.0 / 255.0) + (color - luma) * (224.0 / 255.0);
 #endif
     out_color = vec4(color, 1.0);
 }

@@ -41,16 +41,11 @@ public:
 
 class FrameRender {
 public:
-    FrameRender(std::shared_ptr<CD3DRender> pD3DRender);
+    FrameRender(std::shared_ptr<CD3DRender> pD3DRender, bool outputYuv = false);
     virtual ~FrameRender();
 
     bool Startup();
-    void SetViewParams(
-        vr::HmdRect2_t projLeft,
-        vr::HmdMatrix34_t eyeToHeadLeft,
-        vr::HmdRect2_t projRight,
-        vr::HmdMatrix34_t eyeToHeadRight
-    );
+    void SetViewParams(vr::HmdRect2_t projLeft, vr::HmdRect2_t projRight);
     bool RenderFrame(
         ID3D11Texture2D* pTexture[][2],
         vr::VRTextureBounds_t bounds[][2],
@@ -64,9 +59,12 @@ public:
     void GetEncodingResolution(uint32_t* width, uint32_t* height);
 
     ComPtr<ID3D11Texture2D> GetTexture();
+    const FfiFoveatedEncodingParams& GetFoveationParams() const { return m_foveationParams; }
 
 private:
     std::shared_ptr<CD3DRender> m_pD3DRender;
+    const bool m_outputYuv;
+    FfiFoveatedEncodingParams m_foveationParams = { };
     ComPtr<ID3D11Texture2D> m_pStagingTexture;
 
     ComPtr<ID3D11VertexShader> m_pVertexShader;
@@ -94,7 +92,6 @@ private:
     ComPtr<ID3D11ShaderResourceView> m_messageBGResourceView;
 
     vr::HmdRect2_t m_viewProj[2];
-    vr::HmdMatrix34_t m_eyeToHead[2];
 
     struct SimpleVertex {
         DirectX::XMFLOAT4 Pos;

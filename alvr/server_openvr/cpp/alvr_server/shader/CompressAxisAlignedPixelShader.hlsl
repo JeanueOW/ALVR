@@ -1,16 +1,8 @@
-// Compress to rectangular slices
-
+#include "AreaAverage.hlsli"
 #include "FoveatedRendering.hlsli"
-
-
+#include "Srgb.hlsli"
 
 Texture2D<float4> compositionTexture;
-
-SamplerState trilinearSampler {
-	Filter = MIN_MAG_MIP_LINEAR;
-	//AddressU = Wrap;
-	//AddressV = Wrap;
-};
 
 float CompressAxis(float eyeUV, float centerSizeAxis, float centerShiftAxis, float edgeRatioAxis) {
 	float c0 = (1. - centerSizeAxis) / 2.;
@@ -36,15 +28,31 @@ float CompressAxis(float eyeUV, float centerSizeAxis, float centerShiftAxis, flo
 	return center;
 }
 
-float4 main(float2 uv : TEXCOORD0) : SV_Target {
-	bool isRightEye = uv.x > 0.5;
-	float2 eyeUV = TextureToEyeUV(uv, isRightEye) / eyeSizeRatio;
-	float2 centerShift = isRightEye ? centerShiftRight : centerShiftLeft;
-
-	float2 compressedUV = float2(
-		CompressAxis(eyeUV.x, centerSize.x, centerShift.x, edgeRatio.x),
-		CompressAxis(eyeUV.y, centerSize.y, centerShift.y, edgeRatio.y)
+float2 SourceEdge(float2 edge, float2 shift) {
+	float2 uv = saturate(edge / (optimizedResolution * eyeSizeRatio));
+	return targetResolution * float2(
+		CompressAxis(uv.x, centerSize.x, shift.x, edgeRatio.x),
+		CompressAxis(uv.y, centerSize.y, shift.y, edgeRatio.y)
 	);
+}
 
-	return compositionTexture.Sample(trilinearSampler, EyeToTextureUV(compressedUV, isRightEye));
+float4 main(float2 uv : TEXCOORD0, float4 position : SV_Position) : SV_Target {
+	uint2 pixel = uint2(position.xy);
+	bool right = pixel.x >= optimizedResolution.x;
+	if (right) {
+		pixel.x = 2 * optimizedResolution.x - 1 - pixel.x;
+	}
+	float2 shift = right ? centerShiftRight : centerShiftLeft;
+	float2 lo = SourceEdge(pixel, shift);
+	float2 hi = SourceEdge(pixel + 1, shift);
+
+	// Padding collapses to the outer edge. Keep a full texel inside this eye.
+	float2 extra = 0.5 * max(1.0 - (hi - lo), 0.0);
+	lo = clamp(lo - extra, 0, targetResolution - 1);
+	hi = clamp(hi + extra, 1, targetResolution);
+	float4 color = AreaAverage(compositionTexture, lo, hi, targetResolution, right);
+	if (encodeSrgb) {
+		color.rgb = EncodeSrgb(color.rgb);
+	}
+	return color;
 }
