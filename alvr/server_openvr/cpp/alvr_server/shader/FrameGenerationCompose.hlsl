@@ -42,32 +42,44 @@ float Cost(float2 pixel, float2 d, float eye) {
 	return sum / 9;
 }
 
-// One vector for each block of the generated image, and what is left of the difference
+// One vector for each block of the generated image, what is left of the difference,
+// and how far LSFG's own forward and backward refined flows disagree.
 [numthreads(8, 8, 1)]
 void Motion(uint3 id : SV_DispatchThreadID) {
+	if (any(id.xy >= (uint2(size) + 7) / 8)) return;
 	float2 center = (id.xy + 0.5) * BLOCK;
 	float eye = EyeOf(center.x);
 	float2 uv = center / size;
-	float2 candidates[5];
+	float2 fineBack, fineFwd, coarseBack, coarseFwd;
 	if (packedFlow) {
 		float4 coarse = flow[0].SampleLevel(bilinear, uv, 0) * flowScale;
 		float4 fine = flow[1].SampleLevel(bilinear, uv, 0) * flowScale;
-		candidates[0] = -coarse.xy;
-		candidates[1] = coarse.zw;
-		candidates[2] = -fine.xy;
-		candidates[3] = fine.zw;
+		coarseBack = -coarse.xy;
+		coarseFwd = coarse.zw;
+		fineBack = -fine.xy;
+		fineFwd = fine.zw;
 	} else {
-		candidates[0] = -flow[0].SampleLevel(bilinear, uv, 0).xy * flowScale;
-		candidates[1] = flow[1].SampleLevel(bilinear, uv, 0).xy * flowScale;
-		candidates[2] = -flow[2].SampleLevel(bilinear, uv, 0).xy * flowScale;
-		candidates[3] = flow[3].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		coarseBack = -flow[0].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		coarseFwd = flow[1].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		fineBack = -flow[2].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		fineFwd = flow[3].SampleLevel(bilinear, uv, 0).xy * flowScale;
 	}
-	candidates[4] = float2(0, 0);
-	float2 best = 0;
-	float least = 1e9;
-	[loop] for (uint k = 0; k < 5; ++k) {
+	float flowGap = length(fineBack - fineFwd);
+	// Prefer LSFG's smooth refined consensus first so flat/textured static blocks do not
+	// jitter between noisy coarse flow candidates on tiny luma noise.
+	float2 candidates[6];
+	candidates[0] = 0.5 * (fineBack + fineFwd);
+	candidates[1] = fineBack;
+	candidates[2] = fineFwd;
+	candidates[3] = float2(0, 0);
+	candidates[4] = coarseBack;
+	candidates[5] = coarseFwd;
+	float2 best = candidates[0];
+	float least = Cost(center, best, eye);
+	[loop] for (uint k = 1; k < 6; ++k) {
+		float margin = k >= 4 ? 0.003 : 0.001;
 		float cost = Cost(center, candidates[k], eye);
-		if (cost < least) {
+		if (cost + margin < least) {
 			least = cost;
 			best = candidates[k];
 		}
@@ -95,17 +107,22 @@ void Motion(uint3 id : SV_DispatchThreadID) {
 			refined -= clamp(float2(h.z * r.x - h.y * r.y, h.x * r.y - h.y * r.x) / (h.x * h.z - h.y * h.y), -1, 1);
 		}
 		float cost = Cost(center, refined, eye);
-		if (cost < least) {
+		if (cost + 0.001 < least) {
 			least = cost;
 			best = refined;
 		}
 	}
-	output[id.xy] = float4(best, least, 0);
+	output[id.xy] = float4(best, least, flowGap);
 }
 
 float3 Read(Texture2D<float4> image, float2 pixel, float eye) {
 	float3 color = SampleSharp(image, bilinear, pixel, size, Low(eye), High(eye));
 	return linearInput ? EncodeSrgb(color) : saturate(color);
+}
+
+float3 ReadGuide(int2 pos, int2 lo, int2 hi) {
+	float3 color = guide[clamp(pos, lo, hi)].rgb;
+	return linearInput ? EncodeSrgb(color) : color;
 }
 
 float Largest(float3 v) { return max(max(v.r, v.g), v.b); }
@@ -116,34 +133,74 @@ void Compose(uint3 id : SV_DispatchThreadID) {
 	float2 pixel = id.xy + 0.5;
 	float eye = EyeOf(pixel.x);
 	float2 grid = pixel / BLOCK - 0.5, f = frac(grid);
+	int2 base = int2(floor(grid));
 	int2 lo = int2(Low(eye) / BLOCK), hi = int2(High(eye) / BLOCK);
-	float4 blocks[4];
-	float weights[4], most = -1, cost = 0;
-	float2 lead = 0;
-	[unroll] for (int i = 0; i < 4; ++i) {
-		int2 o = int2(i & 1, i >> 1);
-		blocks[i] = motion[clamp(int2(floor(grid)) + o, lo, hi)];
-		float near = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y);
-		cost += near * blocks[i].z;
-		weights[i] = near / (0.01 + blocks[i].z);
-		if (weights[i] > most) {
-			most = weights[i];
-			lead = blocks[i].xy;
+
+	// Load the 4x4 block neighborhood once so every corner of the 2x2 bilinear cell sees
+	// all 8 of its neighbors. Bilinearly interpolating each corner's max neighbor jump keeps
+	// the transition across moving object silhouettes C0-smooth with zero 8x8 block edges.
+	float4 m[4][4];
+	[unroll] for (int dy = 0; dy < 4; ++dy) {
+		[unroll] for (int dx = 0; dx < 4; ++dx) {
+			m[dy][dx] = motion[clamp(base + int2(dx - 1, dy - 1), lo, hi)];
 		}
 	}
-	// Do not average across the edge between two motions.
-	float3 sum = float3(lead, 1) * 1e-6;
-	[unroll] for (int j = 0; j < 4; ++j) {
-		float2 off = blocks[j].xy - lead;
-		sum += float3(blocks[j].xy, 1) * weights[j] * saturate(1.5 - dot(off, off));
+
+	float2 d = 0;
+	float cost = 0, smoothGap = 0, smoothEdge = 0;
+	[unroll] for (int i = 0; i < 4; ++i) {
+		int cx = 1 + (i & 1), cy = 1 + (i >> 1);
+		float4 b = m[cy][cx];
+		float near = ((i & 1) ? f.x : 1 - f.x) * ((i >> 1) ? f.y : 1 - f.y);
+		float2 dL = m[cy][cx - 1].xy - b.xy;
+		float2 dR = m[cy][cx + 1].xy - b.xy;
+		float2 dU = m[cy - 1][cx].xy - b.xy;
+		float2 dD = m[cy + 1][cx].xy - b.xy;
+		float jumpSq = max(max(dot(dL, dL), dot(dR, dR)), max(dot(dU, dU), dot(dD, dD)));
+		d += near * b.xy;
+		cost += near * b.z;
+		smoothGap += near * b.w;
+		smoothEdge += near * sqrt(jumpSq);
 	}
-	float2 d = sum.xy / sum.z;
+
+	// Pixel-resolution forward/backward flow disagreement from LSFG's continuous refined flow.
+	float2 uv = pixel / size;
+	float pixelGap;
+	if (packedFlow) {
+		float4 fine = flow[1].SampleLevel(bilinear, uv, 0) * flowScale;
+		pixelGap = length(-fine.xy - fine.zw);
+	} else {
+		float2 back = -flow[2].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		float2 fwd = flow[3].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		pixelGap = length(back - fwd);
+	}
+	float fbGap = max(smoothGap, pixelGap);
+
+	int2 pLo = int2(Low(eye)), pHi = int2(High(eye));
+	int2 p = int2(id.xy);
+	float3 soft = ReadGuide(p, pLo, pHi);
+	float3 softLo = soft, softHi = soft;
+	float3 nL = ReadGuide(p + int2(-1, 0), pLo, pHi);
+	float3 nR = ReadGuide(p + int2(1, 0), pLo, pHi);
+	float3 nU = ReadGuide(p + int2(0, -1), pLo, pHi);
+	float3 nD = ReadGuide(p + int2(0, 1), pLo, pHi);
+	softLo = min(softLo, min(min(nL, nR), min(nU, nD)));
+	softHi = max(softHi, max(max(nL, nR), max(nU, nD)));
+	float softSpan = Largest(softHi - softLo);
 
 	float3 old = Read(previous, pixel - phase * d, eye), now = Read(current, pixel + (1 - phase) * d, eye);
-	float3 soft = guide[id.xy].rgb, sharp = lerp(old, now, phase);
-	if (linearInput) soft = EncodeSrgb(soft);
-	float trust = saturate(1.5 - 12 * cost) * saturate(1.5 - 1.5 * Largest(abs(now - old)))
+	float3 sharp = lerp(old, now, phase);
+
+	float edgeTrust = saturate(1.75 - 0.375 * smoothEdge);
+	float fbTrust = saturate(1.75 - 0.5 * fbGap);
+	float tempDiff = Largest(abs(now - old));
+	float tempTrust = saturate(1.5 - tempDiff / (0.06 + 0.75 * softSpan))
+		* saturate(1.5 - 2.0 * tempDiff);
+	float outOfBox = Largest(max(0, max(softLo - sharp, sharp - softHi)));
+	float guideTrust = saturate(1.8 - outOfBox / (0.04 + 1.15 * softSpan))
 		* saturate(1.5 - 1.5 * Largest(abs(sharp - soft)));
+
+	float trust = saturate(1.5 - 12 * cost) * edgeTrust * fbTrust * tempTrust * guideTrust;
 	float3 color = lerp(soft, sharp, trust);
 	output[id.xy] = float4(linearInput ? DecodeSrgb(color) : color, 1);
 }
