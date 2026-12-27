@@ -22,7 +22,7 @@ class NvEncoderD3D11 : public NvEncoder
 {
 public:
     NvEncoderD3D11(ID3D11Device* pD3D11Device, uint32_t nWidth, uint32_t nHeight, NV_ENC_BUFFER_FORMAT eBufferFormat, 
-        uint32_t nExtraOutputDelay = 3, bool bMotionEstimationOnly = false,  bool bOPInVideoMemory = false);
+        uint32_t nExtraOutputDelay = 3, bool bMotionEstimationOnly = false,  bool bOPInVideoMemory = false, bool bSharedInputs = false);
     virtual ~NvEncoderD3D11();
 
 protected:
@@ -52,4 +52,5 @@ protected:
 
 private:
     ID3D11DeviceContext* m_pD3D11DeviceContext = nullptr;
+    bool m_bSharedInputs = false;
 };

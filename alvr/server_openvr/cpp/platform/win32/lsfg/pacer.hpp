@@ -43,7 +43,7 @@ public:
     std::span<const Output>
     plan(double content, double ready, double slot, double multiplier) noexcept {
         const double delta = content - previous_;
-        if (!started_ || delta <= 0 || delta > 100) {
+        if (!started_ || delta <= 0 || delta > 115) {
             *this = { };
             started_ = true;
             previous_ = content;
@@ -95,24 +95,28 @@ public:
 // lower rate that it can hold, since an uneven one costs more delay and never looks smooth.
 class Cadence {
     double slot_ = 0, fastest_ = 1, slowest_ = 1, retry_ = 1;
-    double steps_ = 1, refresh_ = 0, changed_ = 0, hold_ = 3000;
+    double steps_ = 1, refresh_ = 0, started_ = 0, changed_ = 0, hold_ = 3000;
     uint32_t misses_ = 0;
-    int frames_ = -30; // The GPU clock is low at first and shaders get compiled.
+    int frames_ = 0;
     bool faster_ = false;
+    std::array<double, 4> observed_ { };
+    unsigned observedCount_ = 0;
 
     void change(double time, double steps) noexcept {
         steps_ = steps;
         changed_ = time;
         misses_ = frames_ = 0;
+        observedCount_ = 0;
     }
 
 public:
     Cadence() = default;
     // Steps are slots per game frame. After a repeated frame the game gets a refresh after retry.
+    // Adapt down to 10 FPS (100 ms per game frame), matching original LSFG.
     Cadence(double slot, double fastest, double retry, bool adapt) noexcept
         : slot_(slot)
         , fastest_(fastest)
-        , slowest_(adapt ? std::max(fastest, std::floor(42 / slot)) : fastest)
+        , slowest_(adapt ? std::max(fastest, std::floor(100 / slot + 1e-6)) : fastest)
         , retry_(retry)
         , steps_(fastest) { }
 
@@ -122,10 +126,17 @@ public:
 
     // A game frame arrived, late if there were refreshes without a new one or if the GPU cannot
     // keep up. busy is the part of the time that the GPU worked during the last second, 0 if
-    // unknown.
-    void frame(double time, bool late, double busy) noexcept {
-        // The GPU still has old work queued right after a change.
-        misses_ = misses_ << 1 | uint32_t(++frames_ > 3 && late);
+    // unknown. observedSteps is the measured game interval in output slots, 0 if unknown.
+    void frame(double time, bool late, double busy, double observedSteps = 0) noexcept {
+        if (!started_)
+            started_ = time;
+        // Ignore the first 500 ms after startup (low GPU clocks, shader compilation) and the
+        // first few frames after a cadence change while queued GPU work drains.
+        const bool warming = !changed_ && time - started_ < 500;
+        const bool active = !warming && ++frames_ > 3;
+        misses_ = misses_ << 1 | uint32_t(active && late);
+        if (active && observedSteps > 0)
+            observed_[observedCount_++ % observed_.size()] = observedSteps;
         const int recent = std::popcount(misses_ & 0x3fffffff);
         const double faster = std::max(std::ceil(steps_) - 1, fastest_);
         // Give up quickly on a higher rate that does not work out.
@@ -133,10 +144,18 @@ public:
             // Try a higher rate less often each time the game cannot hold it.
             hold_ = faster_ && time - changed_ < 30000 ? std::min(2 * hold_, 60000.) : 3000;
             faster_ = false;
-            change(time, std::min(std::floor(steps_) + 1, slowest_));
+            double nextSteps = std::floor(steps_) + 1;
+            if (observedCount_ >= observed_.size()) {
+                const double consistent
+                    = std::floor(*std::min_element(observed_.begin(), observed_.end()) + 0.15);
+                nextSteps = std::max(nextSteps, consistent);
+            }
+            change(time, std::min(nextSteps, slowest_));
         } else if (
             steps_ > fastest_ && recent < 2
-            && time - changed_ > hold_
+            && time - changed_
+                > (faster_ && recent == 0 && frames_ >= 12 && busy * steps_ / faster < 0.75 ? 1000.
+                                                                                           : hold_)
             // The work per frame stays the same. Rarely try a close case too, because an
             // idle GPU lowers its clock.
             && busy * steps_ / faster < (time - changed_ > 60000 ? 1.1 : 0.9)
@@ -149,10 +168,13 @@ public:
     // Skip whole slots when late. A shifted grid would make the motion uneven.
     double next(double time, bool repeated) noexcept {
         double due = refresh_ + slot_ * (repeated ? retry_ : steps_);
-        if (!refresh_ || time - due > 100)
+        if (!refresh_ || time - due > std::max(100., slot_ * steps_))
             due = time;
         else if (time - due > slot_ / 4)
             due += slot_ * std::ceil((time - due) / slot_ - 0.25);
+        // SteamVR's vrcompositor times out waiting for PostPresent after 100 ms.
+        if (due - time > 85.)
+            due -= slot_ * std::ceil((due - time - 85.) / slot_);
         return refresh_ = due;
     }
 };
@@ -164,7 +186,7 @@ class Refreshes {
         double time;
         uint64_t pose;
     };
-    std::array<Refresh, 32> items_ { };
+    std::array<Refresh, 64> items_ { };
     uint64_t count_ = 0, last_ = 0;
 
     const Refresh& item(uint64_t i) const noexcept { return items_[i % items_.size()]; }

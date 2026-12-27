@@ -5,6 +5,7 @@
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
+#include <dxgi1_2.h>
 
 VideoEncoderNVENC::VideoEncoderNVENC(
     std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<FrameRender> frameRender
@@ -20,7 +21,12 @@ VideoEncoderNVENC::VideoEncoderNVENC(
     }
 }
 
-VideoEncoderNVENC::~VideoEncoderNVENC() { }
+VideoEncoderNVENC::~VideoEncoderNVENC() {
+    if (m_plainFenceEvent) {
+        CloseHandle(m_plainFenceEvent);
+        m_plainFenceEvent = nullptr;
+    }
+}
 
 void VideoEncoderNVENC::Initialize() {
     //
@@ -54,36 +60,113 @@ void VideoEncoderNVENC::Initialize() {
         format
     );
 
-    try {
-        m_NvNecoder = std::make_shared<NvEncoderD3D11>(
-            m_pD3DRender->GetDevice(), m_renderWidth, m_renderHeight, format, 0
-        );
-    } catch (NVENCException e) {
-        throw MakeException(
-            "NvEnc NvEncoderD3D11 failed. Code=%d %hs\n", e.getErrorCode(), e.what()
-        );
+    // Keep NVENC on its own D3D11 device on the same adapter so a KeyedMutex wait queued
+    // on the render context (e.g. a heavy game frame) cannot stall encoding completed inputs.
+    m_separateDevice = false;
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D11Device5> renderDevice5;
+    if (SUCCEEDED(m_pD3DRender->GetDevice()->QueryInterface(IID_PPV_ARGS(&dxgiDevice)))
+        && SUCCEEDED(dxgiDevice->GetAdapter(&adapter))
+        && SUCCEEDED(m_pD3DRender->GetDevice()->QueryInterface(IID_PPV_ARGS(&renderDevice5)))
+        && SUCCEEDED(m_pD3DRender->GetContext()->QueryInterface(IID_PPV_ARGS(&m_renderContext4)))
+        && SUCCEEDED(renderDevice5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_plainFence)))) {
+        m_plainFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        D3D_FEATURE_LEVEL level;
+        if (m_plainFenceEvent
+            && SUCCEEDED(D3D11CreateDevice(
+                adapter.Get(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                nullptr,
+                0,
+                nullptr,
+                0,
+                D3D11_SDK_VERSION,
+                &m_encodeDevice,
+                &level,
+                &m_encodeContext
+            ))) {
+            m_separateDevice = true;
+        }
     }
 
-    NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
-    NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
-    initializeParams.encodeConfig = &encodeConfig;
-
-    FillEncodeConfig(
-        initializeParams,
-        m_refreshRate,
-        m_renderWidth,
-        m_renderHeight,
-        m_bitrateInMBits * 1'000'000L
-    );
-    try {
-        m_NvNecoder->CreateEncoder(&initializeParams);
-    } catch (NVENCException e) {
-        if (e.getErrorCode() == NV_ENC_ERR_INVALID_PARAM) {
+    auto initEncoder = [&](ID3D11Device* device, bool sharedInputs) {
+        try {
+            m_NvNecoder = std::make_shared<NvEncoderD3D11>(
+                device, m_renderWidth, m_renderHeight, format, 0, false, false, sharedInputs
+            );
+        } catch (NVENCException e) {
             throw MakeException(
-                "This GPU does not support H.265 encoding. (NvEncoderCuda NV_ENC_ERR_INVALID_PARAM)"
+                "NvEnc NvEncoderD3D11 failed. Code=%d %hs\n", e.getErrorCode(), e.what()
             );
         }
-        throw MakeException("NvEnc CreateEncoder failed. Code=%d %hs", e.getErrorCode(), e.what());
+
+        NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
+        NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
+        initializeParams.encodeConfig = &encodeConfig;
+
+        FillEncodeConfig(
+            initializeParams,
+            m_refreshRate,
+            m_renderWidth,
+            m_renderHeight,
+            m_bitrateInMBits * 1'000'000L
+        );
+        try {
+            m_NvNecoder->CreateEncoder(&initializeParams);
+        } catch (NVENCException e) {
+            m_NvNecoder.reset();
+            if (e.getErrorCode() == NV_ENC_ERR_INVALID_PARAM) {
+                throw MakeException(
+                    "This GPU does not support H.265 encoding. (NvEncoderCuda NV_ENC_ERR_INVALID_PARAM)"
+                );
+            }
+            throw MakeException("NvEnc CreateEncoder failed. Code=%d %hs", e.getErrorCode(), e.what());
+        }
+    };
+
+    if (m_separateDevice) {
+        bool ok = false;
+        try {
+            initEncoder(m_encodeDevice.Get(), true);
+            const uint32_t count = m_NvNecoder->GetEncoderBufferCount();
+            m_plainInputs.reserve(count);
+            ok = true;
+            for (uint32_t i = 0; i < count; ++i) {
+                auto opened = OpenOnRenderDevice(
+                    static_cast<ID3D11Texture2D*>(m_NvNecoder->GetInputFrame(i)->inputPtr)
+                );
+                if (!opened) {
+                    ok = false;
+                    break;
+                }
+                m_plainInputs.push_back(std::move(opened));
+            }
+        } catch (const std::exception& e) {
+            Warn("NVENC dedicated device unavailable, falling back to shared device: %s", e.what());
+        }
+        if (ok) {
+            Info("NVENC using dedicated D3D11 device.\n");
+        } else {
+            m_plainInputs.clear();
+            if (m_NvNecoder) {
+                m_NvNecoder->DestroyEncoder();
+                m_NvNecoder.reset();
+            }
+            m_encodeContext.Reset();
+            m_encodeDevice.Reset();
+            m_plainFence.Reset();
+            m_renderContext4.Reset();
+            if (m_plainFenceEvent) {
+                CloseHandle(m_plainFenceEvent);
+                m_plainFenceEvent = nullptr;
+            }
+            m_separateDevice = false;
+        }
+    }
+
+    if (!m_separateDevice) {
+        initEncoder(m_pD3DRender->GetDevice(), false);
     }
 
     Debug("CNvEncoder is successfully initialized.\n");
@@ -103,6 +186,17 @@ void VideoEncoderNVENC::Shutdown() {
         m_NvNecoder->DestroyEncoder();
         m_NvNecoder.reset();
     }
+    m_sharedInputs.clear();
+    m_plainInputs.clear();
+    m_plainFence.Reset();
+    m_renderContext4.Reset();
+    m_encodeContext.Reset();
+    m_encodeDevice.Reset();
+    if (m_plainFenceEvent) {
+        CloseHandle(m_plainFenceEvent);
+        m_plainFenceEvent = nullptr;
+    }
+    m_separateDevice = false;
 
     Debug("CNvEncoder::Shutdown\n");
 
@@ -111,12 +205,45 @@ void VideoEncoderNVENC::Shutdown() {
     }
 }
 
+ComPtr<ID3D11Texture2D> VideoEncoderNVENC::OpenOnRenderDevice(ID3D11Texture2D* encodeTexture) {
+    ComPtr<IDXGIResource1> resource;
+    HANDLE handle = nullptr;
+    if (!encodeTexture || FAILED(encodeTexture->QueryInterface(IID_PPV_ARGS(&resource)))
+        || FAILED(resource->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle))) {
+        return nullptr;
+    }
+    ComPtr<ID3D11Device1> renderDevice1;
+    ComPtr<ID3D11Texture2D> opened;
+    const HRESULT hr = SUCCEEDED(m_pD3DRender->GetDevice()->QueryInterface(IID_PPV_ARGS(&renderDevice1)))
+        ? renderDevice1->OpenSharedResource1(handle, IID_PPV_ARGS(&opened))
+        : E_FAIL;
+    CloseHandle(handle);
+    return SUCCEEDED(hr) ? opened : nullptr;
+}
+
+void VideoEncoderNVENC::WaitPlainFence(uint64_t value) {
+    if (m_plainFence->GetCompletedValue() < value) {
+        if (SUCCEEDED(m_plainFence->SetEventOnCompletion(value, m_plainFenceEvent))) {
+            WaitForSingleObject(m_plainFenceEvent, 2000);
+        }
+    }
+}
+
 ComPtr<ID3D11Texture2D> VideoEncoderNVENC::CreateInput() {
     // With B-frames an input stays in use after Transmit.
     if (m_NvNecoder->GetEncoderBufferCount() > 1) {
         return nullptr;
     }
-    return static_cast<ID3D11Texture2D*>(m_NvNecoder->AddInput());
+    auto* encodeTexture = static_cast<ID3D11Texture2D*>(m_NvNecoder->AddInput());
+    if (!m_separateDevice) {
+        return encodeTexture;
+    }
+    auto opened = OpenOnRenderDevice(encodeTexture);
+    if (!opened) {
+        return nullptr;
+    }
+    m_sharedInputs[opened.Get()] = m_NvNecoder->FindInput(encodeTexture);
+    return opened;
 }
 
 void VideoEncoderNVENC::Transmit(
@@ -142,14 +269,33 @@ void VideoEncoderNVENC::Transmit(
 
     std::vector<std::vector<uint8_t>> vPacket;
 
-    ContextLock lock(m_sharedContext);
-    const int input = m_NvNecoder->FindInput(pTexture);
-    if (input < 0) {
-        const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
+    int input = -1;
+    ContextLock lock(m_separateDevice ? nullptr : m_sharedContext);
+    if (m_separateDevice) {
+        auto it = m_sharedInputs.find(pTexture);
+        if (it != m_sharedInputs.end()) {
+            input = it->second;
+        } else {
+            const uint32_t bfrIdx = m_NvNecoder->GetNextInputIndex();
+            uint64_t fenceValue = 0;
+            {
+                ContextLock renderLock(m_sharedContext);
+                m_pD3DRender->GetContext()->CopyResource(m_plainInputs[bfrIdx].Get(), pTexture);
+                fenceValue = ++m_plainFenceValue;
+                m_renderContext4->Signal(m_plainFence.Get(), fenceValue);
+                m_renderContext4->Flush();
+            }
+            WaitPlainFence(fenceValue);
+        }
+    } else {
+        input = m_NvNecoder->FindInput(pTexture);
+        if (input < 0) {
+            const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
 
-        ID3D11Texture2D* pInputTexture
-            = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
-        m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+            ID3D11Texture2D* pInputTexture
+                = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
+            m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+        }
     }
 
     NV_ENC_PIC_PARAMS picParams = {};

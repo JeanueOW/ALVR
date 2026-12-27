@@ -265,6 +265,8 @@ public:
     *  @brief This function returns the number of allocated buffers.
     */
     uint32_t GetEncoderBufferCount() const { return m_nEncoderBuffer; }
+    const NvEncInputFrame* GetInputFrame(uint32_t index) const { return &m_vInputFrames[index]; }
+    uint32_t GetNextInputIndex() const { return m_iToSend % m_nEncoderBuffer; }
 protected:
 
     /**

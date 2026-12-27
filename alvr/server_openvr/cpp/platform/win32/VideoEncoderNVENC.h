@@ -4,7 +4,9 @@
 #include "NvEncoderD3D11.h"
 #include "VideoEncoder.h"
 #include "shared/d3drender.h"
+#include <d3d11_4.h>
 #include <memory>
+#include <unordered_map>
 
 enum AdaptiveQuantizationMode { SpatialAQ = 1, TemporalAQ = 2 };
 
@@ -36,11 +38,22 @@ private:
         int renderHeight,
         uint64_t bitrate_bps
     );
+    ComPtr<ID3D11Texture2D> OpenOnRenderDevice(ID3D11Texture2D* encodeTexture);
+    void WaitPlainFence(uint64_t value);
 
     std::ofstream fpOut;
     std::shared_ptr<NvEncoder> m_NvNecoder;
 
     std::shared_ptr<CD3DRender> m_pD3DRender;
+    ComPtr<ID3D11Device> m_encodeDevice;
+    ComPtr<ID3D11DeviceContext> m_encodeContext;
+    ComPtr<ID3D11DeviceContext4> m_renderContext4;
+    ComPtr<ID3D11Fence> m_plainFence;
+    HANDLE m_plainFenceEvent = nullptr;
+    uint64_t m_plainFenceValue = 0;
+    bool m_separateDevice = false;
+    std::vector<ComPtr<ID3D11Texture2D>> m_plainInputs;
+    std::unordered_map<ID3D11Texture2D*, int> m_sharedInputs;
 
     std::shared_ptr<FrameRender> m_frameRender;
     unsigned int m_centerQualityBias;

@@ -297,9 +297,15 @@ public:
     void Close() { file.reset(); }
 };
 
-// The images wait for a slow GPU, but not longer than this many ms. The game has to run at a lower
-// rate then.
+// Normal GPU budget for frame generation at high rates. Async games (e.g. OpenXR/UEVR) can submit
+// Present() while the game's own GPU work is still queued on the KeyedMutex, so gpu_ms can
+// legitimately approach one game frame interval without the stream being stalled.
 constexpr double MOST_GPU_TIME = 25;
+constexpr double MAX_PACER_GPU_TIME = 120;
+// Match original LSFG: generate frames at 10 FPS and above, suspend below 10 FPS.
+constexpr double MIN_BASE_FPS_INTERVAL_MS = 100.0;
+constexpr double DISABLE_AVG_INTERVAL_MS = 102.0;
+constexpr double DISABLE_SINGLE_GAP_MS = 110.0;
 
 struct Generator {
     Config config;
@@ -328,6 +334,9 @@ struct Generator {
     GpuLoad load;
     Stopwatch stopwatch;
     bool previousPrepared = false;
+    bool belowMinFps = false;
+    double baseInterval = 0, lastArrival = 0;
+    uint64_t lastTimestamp = 0;
     unsigned missed = 0; // Refreshes since the last game frame
     uint64_t frameCount = 0, imageCount = 0; // given to the GPU
     std::atomic<bool> failed = false;
@@ -479,11 +488,11 @@ struct Generator {
         guide = std::make_unique<Image>(device.Get(), rgb, true);
     }
 
-    // Encoder inputs for the images of a game frame and for those that wait up to 150 ms
+    // Encoder inputs for the images of a game frame and for those that wait up to 200 ms
     size_t InputCount() const {
         const double most = output ? cadence.slowest() : config.multiplier;
         const double fps = output ? output : refresh * config.multiplier;
-        return size_t(std::min(most + 0.15 * fps, 32.));
+        return size_t(std::min(most + 0.20 * fps, 40.));
     }
 
     void Warp(const Image& current, const Views& views) {
@@ -776,17 +785,15 @@ struct FrameGeneration::Impl {
         const unsigned missed = std::exchange(g.missed, 0);
         const double gpuTime = g.stopwatch.cost.exchange(0);
         double cost = 3;
-        bool restart;
+        bool hardRestart;
         TimingLog::Sent before;
         {
             std::lock_guard lock(mutex);
             slot.refresh = refreshes.find(timestamp);
             before = std::exchange(sent, { });
-            restart = std::exchange(reset, false) || !timestamp
-                || (g.previous
-                    && (slot.arrival - g.previous->arrival > 100
-                        || timestamp <= g.previous->timestamp));
-            if (restart)
+            hardRestart = std::exchange(reset, false) || !timestamp
+                || (g.lastTimestamp && timestamp <= g.lastTimestamp);
+            if (hardRestart)
                 g.processing = { };
             else if (gpuTime)
                 g.processing.add(gpuTime);
@@ -810,97 +817,156 @@ struct FrameGeneration::Impl {
         const double unit = g.cadence.slot() ? g.cadence.slot() : 1000 / g.refresh;
         if (!slot.refresh)
             slot.refresh = slot.arrival - unit;
+        if (hardRestart) {
+            g.baseInterval = 0;
+            g.belowMinFps = false;
+            g.lastArrival = 0;
+            g.lastTimestamp = 0;
+        } else if (g.lastArrival > 0) {
+            const double gap = slot.arrival - g.lastArrival;
+            const double sample = std::min(gap, 200.0);
+            g.baseInterval = g.baseInterval ? g.baseInterval * 0.65 + sample * 0.35 : sample;
+            if (!g.belowMinFps) {
+                if (gap > DISABLE_SINGLE_GAP_MS || g.baseInterval > DISABLE_AVG_INTERVAL_MS)
+                    g.belowMinFps = true;
+            } else if (gap <= DISABLE_SINGLE_GAP_MS && g.baseInterval <= MIN_BASE_FPS_INTERVAL_MS) {
+                g.belowMinFps = false;
+            }
+        }
+        const bool suspend = g.belowMinFps;
         double interval = 0;
+        if (!hardRestart && !suspend && g.previous) {
+            // SteamVR can start two frames with one refresh. The motion still goes on.
+            const auto& last = *g.previous;
+            if (slot.refresh <= last.refresh)
+                slot.refresh = last.refresh
+                    + unit * std::max(1., std::round((slot.arrival - last.arrival) / unit));
+            interval = slot.refresh - last.refresh;
+        }
         const double busy
             = g.load.Get(slot.arrival, g.processing.least() / (unit * g.cadence.steps()));
-        if (!restart) {
-            g.cadence.frame(slot.arrival, missed || gpuTime > MOST_GPU_TIME, busy);
-            if (g.previous) {
-                // SteamVR can start two frames with one refresh. The motion still goes on.
-                const auto& last = *g.previous;
-                if (slot.refresh <= last.refresh)
-                    slot.refresh = last.refresh
-                        + unit * std::max(1., std::round((slot.arrival - last.arrival) / unit));
-                interval = slot.refresh - last.refresh;
-            }
+        if (!hardRestart && !suspend) {
+            const double gpuBudget = std::max(MOST_GPU_TIME, unit * g.cadence.steps());
+            const double observedSteps = interval > 0 ? interval / unit : 0;
+            const bool intervalLate
+                = g.cadence.slot() > 0 && observedSteps > g.cadence.steps() + 0.5;
+            g.cadence.frame(
+                slot.arrival, missed || gpuTime > gpuBudget || intervalLate, busy, observedSteps
+            );
         }
         std::vector<Job> batch;
         uint64_t after = lastOutput;
         unsigned missing = 0;
         {
             ContextLock lock(g.shared.Get());
-            if (restart && g.previous) {
+            if ((hardRestart || suspend) && (g.previous || suspend)) {
                 g.engine->reset();
                 g.pacer = { };
                 g.previous = nullptr;
+                g.previousPrepared = false;
             }
-            const auto plan = g.pacer.plan(
-                slot.refresh,
-                slot.arrival + std::min(cost, MOST_GPU_TIME),
-                g.cadence.slot(),
-                g.config.multiplier
-            );
-            // LSFG 4 estimates both flows in push_frame. Defer this until a gap has a
-            // usable tracking sample. LSFG 3's UI detection needs three successive inputs.
-            bool prepared = false;
-            auto prepare = [&] {
-                if (g.previous)
-                    g.Warp(slot, views);
-                Check(g.engine->push_frame(slot.input.Get()));
-                prepared = true;
-            };
-            if (g.config.algorithm != unsigned(lsfg::Algorithm::Lsfg4) && g.config.uiDetection)
-                prepare();
-            for (auto& output : plan) {
-                const Image* image = &slot;
-                auto ts = timestamp;
-                auto input = std::ranges::find_if(inputs, [](auto& input) {
-                    return input.use_count() == 1;
-                });
-                if (input == inputs.end()) {
-                    ++missing;
-                    continue;
+            if (suspend) {
+                if (timestamp > after) {
+                    auto input = std::ranges::find_if(inputs, [](auto& input) {
+                        return input.use_count() == 1;
+                    });
+                    if (input != inputs.end()) {
+                        auto* yuv = frames->ConvertToYuv(slot.output.Get());
+                        g.context->CopyResource(input->get(), yuv ? yuv : slot.texture.Get());
+                        Check(
+                            g.context->Signal(g.imageFence.Get(), ++g.imageCount),
+                            "Cannot signal frame fence"
+                        );
+                        g.stopwatch.Start(g.imageFence.Get(), g.imageCount, slot.arrival);
+                        batch.push_back(
+                            { .presentation = presentation,
+                              .timestamp = timestamp,
+                              .generator = active,
+                              .input = *input,
+                              .params = slot.params,
+                              .frame = g.frameCount + 1,
+                              .image = g.imageCount,
+                              .arrival = slot.arrival,
+                              .due = 0,
+                              .generated = false,
+                              .first = true }
+                        );
+                    } else {
+                        ++missing;
+                    }
                 }
-                if (output.interpolated()) {
-                    ts = RegisterGeneratedFrame(
-                        g.previous->timestamp, timestamp, after, float(output.phase)
-                    );
-                    if (!ts || ts <= after || ts >= timestamp) {
+            } else {
+                const auto plan = g.pacer.plan(
+                    slot.refresh,
+                    slot.arrival + std::min(cost, MAX_PACER_GPU_TIME),
+                    g.cadence.slot(),
+                    g.config.multiplier
+                );
+                // LSFG 4 estimates both flows in push_frame. Defer this until a gap has a
+                // usable tracking sample. LSFG 3's UI detection needs three successive inputs.
+                bool prepared = false;
+                auto prepare = [&] {
+                    if (g.previous)
+                        g.Warp(slot, views);
+                    Check(g.engine->push_frame(slot.input.Get()));
+                    prepared = true;
+                };
+                if (g.config.algorithm != unsigned(lsfg::Algorithm::Lsfg4) && g.config.uiDetection)
+                    prepare();
+                for (auto& output : plan) {
+                    const Image* image = &slot;
+                    auto ts = timestamp;
+                    auto input = std::ranges::find_if(inputs, [](auto& input) {
+                        return input.use_count() == 1;
+                    });
+                    if (input == inputs.end()) {
                         ++missing;
                         continue;
                     }
-                    if (!prepared)
-                        prepare();
-                    image = g.generated.get();
-                    g.Interpolate(slot, float(output.phase), *image);
+                    if (output.interpolated()) {
+                        ts = RegisterGeneratedFrame(
+                            g.previous->timestamp, timestamp, after, float(output.phase)
+                        );
+                        if (!ts || ts <= after || ts >= timestamp) {
+                            ++missing;
+                            continue;
+                        }
+                        if (!prepared)
+                            prepare();
+                        image = g.generated.get();
+                        g.Interpolate(slot, float(output.phase), *image);
+                    }
+                    if (ts <= after)
+                        continue;
+                    // Converting it once it is due would have to wait for the next game frame's
+                    // work.
+                    auto* yuv = frames->ConvertToYuv(image->output.Get());
+                    g.context->CopyResource(input->get(), yuv ? yuv : image->texture.Get());
+                    Check(
+                        g.context->Signal(g.imageFence.Get(), ++g.imageCount),
+                        "Cannot signal frame fence"
+                    );
+                    // Flush each completed image so the dedicated encoder device starts right away.
+                    g.context->Flush();
+                    if (batch.empty())
+                        g.stopwatch.Start(g.imageFence.Get(), g.imageCount, slot.arrival);
+                    batch.push_back(
+                        { .presentation = presentation,
+                          .timestamp = ts,
+                          .generator = active,
+                          .input = *input,
+                          .params = slot.params,
+                          .frame = g.frameCount + 1,
+                          .image = g.imageCount,
+                          .arrival = slot.arrival,
+                          .due = output.display,
+                          .generated = output.interpolated(),
+                          .first = batch.empty() }
+                    );
+                    after = ts;
                 }
-                if (ts <= after)
-                    continue;
-                // Converting it once it is due would have to wait for the next game frame's work.
-                auto* yuv = frames->ConvertToYuv(image->output.Get());
-                g.context->CopyResource(input->get(), yuv ? yuv : image->texture.Get());
-                Check(
-                    g.context->Signal(g.imageFence.Get(), ++g.imageCount),
-                    "Cannot signal frame fence"
-                );
-                if (batch.empty())
-                    g.stopwatch.Start(g.imageFence.Get(), g.imageCount, slot.arrival);
-                batch.push_back(
-                    { .presentation = presentation,
-                      .timestamp = ts,
-                      .generator = active,
-                      .input = *input,
-                      .params = slot.params,
-                      .frame = g.frameCount + 1,
-                      .image = g.imageCount,
-                      .arrival = slot.arrival,
-                      .due = output.display,
-                      .generated = output.interpolated(),
-                      .first = batch.empty() }
-                );
-                after = ts;
+                g.previousPrepared = prepared;
             }
-            g.previousPrepared = prepared;
             // The context retains bound objects even after the last generator has been released.
             g.context->CSSetShader(nullptr, nullptr, 0);
             ID3D11SamplerState* empty[2] { };
@@ -917,7 +983,9 @@ struct FrameGeneration::Impl {
             skipped += missing;
             sent.skipped += missing;
         }
-        g.previous = current;
+        g.previous = suspend ? nullptr : current;
+        g.lastArrival = slot.arrival;
+        g.lastTimestamp = timestamp;
         Enqueue(batch);
         const double cpu = lsfg::now() - slot.arrival;
         timing.Row(
@@ -1053,11 +1121,11 @@ FrameGeneration::Mode FrameGeneration::Begin(double arrival, uint64_t timestamp)
     }
     m->stalled = m->repeated = false;
     auto& g = *m->active;
-    if (timestamp && g.previous && g.previous->timestamp == timestamp
+    if (timestamp && g.lastTimestamp && g.lastTimestamp == timestamp
         && (!m->reset || m->lastOutput)) {
         m->repeated = true;
         ++g.missed;
-        if (arrival - g.previous->arrival <= 100)
+        if (arrival - g.lastArrival <= DISABLE_SINGLE_GAP_MS)
             return Mode::Skip;
         m->stalled = true;
         if (m->busy || !m->jobs.empty())
@@ -1078,6 +1146,7 @@ FrameGeneration::Mode FrameGeneration::Begin(double arrival, uint64_t timestamp)
     // A busy GPU must not collect ever more work. Waiting here would keep SteamVR from reusing
     // its swap textures.
     if (g.frameCount > g.frameFence->GetCompletedValue() + 2) {
+        ++g.missed;
         ++m->skipped;
         return Mode::Skip;
     }
@@ -1120,7 +1189,7 @@ void FrameGeneration::WaitForEncode() {
 }
 
 double FrameGeneration::Throttle() {
-    if (m->stopping || !m->active || m->active->failed || m->stalled)
+    if (m->stopping || !m->active || m->active->failed || m->stalled || m->active->belowMinFps)
         return 0;
     auto& g = *m->active;
     auto& config = g.config;
