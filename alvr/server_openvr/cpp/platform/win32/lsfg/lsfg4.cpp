@@ -55,11 +55,13 @@ namespace {
                 allocate(ui_acc_, layout_.f(1), r);
             }
         }
-        std::array<ID3D11ShaderResourceView*, 4> motion() const noexcept override {
-            return { a_.flow[0].srv.Get(),
-                     b_.flow[0].srv.Get(),
-                     a_.refined[0].srv.Get(),
-                     b_.refined[0].srv.Get() };
+        Motion motion() const noexcept override {
+            return { { a_.flow[0].srv.Get(),
+                       b_.flow[0].srv.Get(),
+                       a_.refined[0].srv.Get(),
+                       b_.refined[0].srv.Get() },
+                     cb_.inverse,
+                     false };
         }
 
     private:

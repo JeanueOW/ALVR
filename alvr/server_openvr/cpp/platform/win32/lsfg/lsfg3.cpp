@@ -52,6 +52,11 @@ namespace {
                 for (unsigned i = 0; i < 6; ++i)
                     allocate(ui_[i], layout_.ui(i), DXGI_FORMAT_R8_UNORM);
         }
+        Motion motion() const noexcept override {
+            return { { levels_[0].flow.srv.Get(), levels_[0].refined.srv.Get(), nullptr, nullptr },
+                     2.0f / layout_.scale,
+                     true };
+        }
 
     private:
         void activate() noexcept override {

@@ -73,7 +73,7 @@ static_assert(sizeof(WarpConstants) == 208);
 
 struct ComposeConstants {
     float size[2], phase, flowScale;
-    unsigned linearInput, padding[3];
+    unsigned linearInput, packedFlow, padding[2];
 };
 static_assert(sizeof(ComposeConstants) == 32);
 
@@ -424,7 +424,7 @@ struct Generator {
         warped = std::make_unique<Image>(device.Get(), rgb, true);
         generated = std::make_unique<Image>(device.Get(), rgb, true);
         // The thresholds of the composition are made for SDR.
-        if (engine->motion()[0] && !hdr)
+        if (engine->motion().textures[0] && !hdr)
             CreateComposition();
     }
 
@@ -555,15 +555,16 @@ struct Generator {
         Check(engine->generate(phase, (compose ? guide.get() : &target)->uav.Get()));
         if (!compose)
             return;
+        const auto flow = engine->motion();
         const ComposeConstants data {
-            { float(rgb.Width), float(rgb.Height) }, phase, 1 / scale, linear
+            { float(rgb.Width), float(rgb.Height) }, phase, flow.pixelScale, linear, flow.packed
         };
         context->UpdateSubresource(composeConstants.Get(), 0, nullptr, &data, 0, 0);
         context->CSSetConstantBuffers(0, 1, composeConstants.GetAddressOf());
         context->CSSetSamplers(0, 1, sampler.GetAddressOf());
-        const auto flow = engine->motion();
-        ID3D11ShaderResourceView* inputs[8]
-            = { turned, current.input.Get(), flow[0], flow[1], flow[2], flow[3] };
+        ID3D11ShaderResourceView* inputs[8] = { turned,           current.input.Get(),
+                                                flow.textures[0], flow.textures[1],
+                                                flow.textures[2], flow.textures[3] };
         ID3D11ShaderResourceView* empty[8] { };
         auto run = [&](ID3D11ComputeShader* shader, ID3D11UnorderedAccessView* uav, UINT size) {
             context->CSSetShader(shader, nullptr, 0);

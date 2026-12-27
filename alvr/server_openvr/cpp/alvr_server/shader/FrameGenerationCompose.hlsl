@@ -6,7 +6,7 @@
 
 Texture2D<float4> previous : register(t0); // already turned to the current orientation
 Texture2D<float4> current : register(t1);
-Texture2D<float2> flow[4] : register(t2); // backward, forward, both again refined
+Texture2D<float4> flow[4] : register(t2); // LSFG 4: four RG views; LSFG 3: two RGBA views (xy=back, zw=fwd)
 Texture2D<float4> motion : register(t6);
 Texture2D<float4> guide : register(t7); // the image of LSFG
 SamplerState bilinear : register(s0);
@@ -17,6 +17,7 @@ cbuffer Params {
 	float phase; // 0 is the previous frame, 1 the current one
 	float flowScale; // pixels per unit of flow
 	uint linearInput;
+	uint packedFlow;
 };
 
 static const float BLOCK = 8;
@@ -47,11 +48,21 @@ void Motion(uint3 id : SV_DispatchThreadID) {
 	float2 center = (id.xy + 0.5) * BLOCK;
 	float eye = EyeOf(center.x);
 	float2 uv = center / size;
-	float2 candidates[5] = {
-		-flow[0].SampleLevel(bilinear, uv, 0) * flowScale, flow[1].SampleLevel(bilinear, uv, 0) * flowScale,
-		-flow[2].SampleLevel(bilinear, uv, 0) * flowScale, flow[3].SampleLevel(bilinear, uv, 0) * flowScale,
-		float2(0, 0)
-	};
+	float2 candidates[5];
+	if (packedFlow) {
+		float4 coarse = flow[0].SampleLevel(bilinear, uv, 0) * flowScale;
+		float4 fine = flow[1].SampleLevel(bilinear, uv, 0) * flowScale;
+		candidates[0] = -coarse.xy;
+		candidates[1] = coarse.zw;
+		candidates[2] = -fine.xy;
+		candidates[3] = fine.zw;
+	} else {
+		candidates[0] = -flow[0].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		candidates[1] = flow[1].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		candidates[2] = -flow[2].SampleLevel(bilinear, uv, 0).xy * flowScale;
+		candidates[3] = flow[3].SampleLevel(bilinear, uv, 0).xy * flowScale;
+	}
+	candidates[4] = float2(0, 0);
 	float2 best = 0;
 	float least = 1e9;
 	[loop] for (uint k = 0; k < 5; ++k) {

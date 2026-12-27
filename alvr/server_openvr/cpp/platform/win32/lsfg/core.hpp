@@ -61,9 +61,14 @@ public:
     // Renders the image at 0 < t < 1 between the last two frames. The target
     // needs the configured size and format.
     virtual Status generate(float t, ID3D11UnorderedAccessView* target) noexcept = 0;
-    // Motion between the last two frames, in pixels of the scaled input: from the current to the
-    // previous one, the other way, then both refined. Only LSFG 4 provides it.
-    virtual std::array<ID3D11ShaderResourceView*, 4> motion() const noexcept { return { }; }
+    // Motion between the last two frames: LSFG 4 provides four RG textures (backward/forward
+    // coarse and refined), LSFG 3 provides two RGBA textures (xy=backward, zw=forward).
+    struct Motion {
+        std::array<ID3D11ShaderResourceView*, 4> textures { };
+        float pixelScale = 0;
+        bool packed = false;
+    };
+    virtual Motion motion() const noexcept { return { }; }
     virtual void reset() noexcept = 0;
     virtual bool ready() const noexcept = 0;
 };
