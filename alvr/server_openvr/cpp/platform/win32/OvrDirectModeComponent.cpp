@@ -1,4 +1,6 @@
 #include "OvrDirectModeComponent.h"
+#include "lsfg/clock.hpp"
+#include <utility>
 
 OvrDirectModeComponent::OvrDirectModeComponent(
     std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<PoseHistory> poseHistory
@@ -8,6 +10,8 @@ OvrDirectModeComponent::OvrDirectModeComponent(
     , m_submitLayer(0) { }
 
 void OvrDirectModeComponent::SetEncoder(std::shared_ptr<CEncoder> pEncoder) {
+    std::lock_guard lock(m_presentMutex);
+    m_generationPending = false;
     m_pEncoder = pEncoder;
 }
 
@@ -169,30 +173,17 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
 
     m_presentMutex.lock();
 
-    // mHmdPose is the same pose for both eyes, getting the eye view pose
-    //  requires some records keeping, unfortunately (m_eyeToHead)
-    auto pPose = &perEye[0].mHmdPose;
-
     if (m_submitLayer == 0) {
-        // Detect FrameIndex of submitted frame by pPose.
-        // This is important part to achieve smooth headtracking.
-        // We search for history of TrackingInfo and find the TrackingInfo which have nearest matrix
-        // value.
-
-        auto pose = m_poseHistory->GetBestPoseMatch(*pPose);
-        if (pose) {
-            // found the frameIndex
-            m_prevTargetTimestampNs = m_targetTimestampNs;
-            m_targetTimestampNs = pose->targetTimestampNs;
-
-            m_prevFramePoseRotation = m_framePoseRotation;
-            m_framePoseRotation.x = pose->motion.pose.orientation.x;
-            m_framePoseRotation.y = pose->motion.pose.orientation.y;
-            m_framePoseRotation.z = pose->motion.pose.orientation.z;
-            m_framePoseRotation.w = pose->motion.pose.orientation.w;
-        } else {
-            m_targetTimestampNs = 0;
-            m_framePoseRotation = HmdQuaternion_Init(0.0, 0.0, 0.0, 0.0);
+        // SteamVR resubmits the same swap images when the game misses a frame. Keep
+        // their original timestamp even if newer, identical tracking samples arrived.
+        const auto& pose = perEye[0].mHmdPose;
+        const auto& last = m_submitLayers[0];
+        const bool repeated = m_targetTimestampNs && last[0].hTexture == perEye[0].hTexture
+            && last[1].hTexture == perEye[1].hTexture
+            && !memcmp(&last[0].mHmdPose, &pose, sizeof(pose));
+        if (!repeated) {
+            auto match = m_poseHistory->GetBestPoseMatch(pose);
+            m_targetTimestampNs = match ? match->targetTimestampNs : 0;
         }
     }
     if (m_submitLayer < MAX_LAYERS) {
@@ -210,11 +201,22 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
 
 /** Submits queued layers for display. */
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
+    const auto arrival = lsfg::now();
     Debug("OvrDirectModeComponent::Present");
 
-    m_presentMutex.lock();
+    std::lock_guard lock(m_presentMutex);
 
-    ReportPresent(m_targetTimestampNs, 0);
+    m_generationPending = false;
+    auto encoderLock = m_pEncoder ? m_pEncoder->LockPresent() : std::unique_lock<std::mutex>();
+    const auto mode = m_pEncoder ? m_pEncoder->Frames().Begin(arrival, m_targetTimestampNs)
+                                 : FrameGeneration::Mode::Plain;
+    if (mode == FrameGeneration::Mode::Skip) {
+        m_submitLayer = 0;
+        return;
+    }
+    if (mode == FrameGeneration::Mode::Plain) {
+        ReportPresent(m_targetTimestampNs, 0, 0);
+    }
 
     bool useMutex = true;
 
@@ -223,15 +225,9 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     uint32_t layerCount = m_submitLayer;
     m_submitLayer = 0;
 
-    if (m_prevTargetTimestampNs == m_targetTimestampNs) {
-        Debug("Discard duplicated frame. FrameIndex=%llu (Ignoring)", m_targetTimestampNs);
-        // return;
-    }
-
     ID3D11Texture2D* pSyncTexture = m_pD3DRender->GetSharedTexture((HANDLE)syncTexture);
     if (!pSyncTexture) {
         Warn("[VDispDvr] SyncTexture is NULL!");
-        m_presentMutex.unlock();
         return;
     }
 
@@ -249,7 +245,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
                     "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
                 );
                 pKeyedMutex->Release();
-                m_presentMutex.unlock();
                 return;
             }
         }
@@ -264,19 +259,44 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         }
     }
 
-    ReportComposed(m_targetTimestampNs, 0);
-
-    if (m_pEncoder) {
-        m_pEncoder->NewFrameReady();
+    if (mode == FrameGeneration::Mode::Plain) {
+        ReportComposed(m_targetTimestampNs, 0);
     }
 
-    m_presentMutex.unlock();
+    // Generation uses our own copy. Let SteamVR acknowledge the swap textures before
+    // submitting optical flow, which can block when the GPU command queue is full.
+    if (mode == FrameGeneration::Mode::Generate) {
+        m_generationPending = true;
+    } else if (m_pEncoder) {
+        m_pEncoder->NewFrameReady();
+    }
 }
 
 void OvrDirectModeComponent::PostPresent(const vr::IVRDriverDirectModeComponent::Throttling_t*) {
     Debug("OvrDirectModeComponent::PostPresent");
 
-    WaitForFramePacing();
+    double refresh = 0;
+    {
+        std::lock_guard lock(m_presentMutex);
+        if (m_pEncoder) {
+            auto encoderLock = m_pEncoder->LockPresent();
+            if (std::exchange(m_generationPending, false))
+                m_pEncoder->NewFrameReady();
+            refresh = m_pEncoder->Frames().Throttle();
+        }
+    }
+    if (refresh) {
+        const double remaining = refresh - lsfg::now();
+        if (remaining > 0 && m_timer.arm(remaining))
+            WaitForSingleObject(m_timer.value, 1000);
+    } else {
+        WaitForFramePacing();
+        refresh = lsfg::now();
+    }
+    // SteamVR signals the refresh when this returns, then the game gets the newest pose.
+    std::lock_guard lock(m_presentMutex);
+    if (m_pEncoder)
+        m_pEncoder->Frames().Refreshed(refresh, m_poseHistory->LastSubmitted());
 }
 
 void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
@@ -337,7 +357,10 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     if (m_pEncoder) {
         // Wait for the encoder to be ready.  This is important because the encoder thread
         // blocks on transmit which uses our shared d3d context (which is not thread safe).
-        m_pEncoder->WaitForEncode();
+        // Frame generation guards the context and keeps its own copies of the image instead.
+        if (!m_pEncoder->Frames().SharedContext()) {
+            m_pEncoder->WaitForEncode();
+        }
 
         std::string debugText;
 

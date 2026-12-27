@@ -3,6 +3,7 @@
 #include "alvr_server/PoseHistory.h"
 #include "alvr_server/Utils.h"
 #include "alvr_server/openvr_driver_wrap.h"
+#include "lsfg/clock.hpp"
 
 #include "alvr_server/bindings.h"
 
@@ -67,10 +68,9 @@ private:
     static const int MAX_LAYERS = 10;
     int m_submitLayer;
     SubmitLayerPerEye_t m_submitLayers[MAX_LAYERS][2];
-    vr::HmdQuaternion_t m_prevFramePoseRotation;
-    vr::HmdQuaternion_t m_framePoseRotation;
-    uint64_t m_targetTimestampNs;
-    uint64_t m_prevTargetTimestampNs;
+    uint64_t m_targetTimestampNs = 0;
+    bool m_generationPending = false;
+    lsfg::Timer m_timer;
 
     std::mutex m_presentMutex;
 };

@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod pacing;
 
 use alvr_common::anyhow::Result;
 use alvr_session::{CodecType, MediacodecProperty};
@@ -43,10 +45,30 @@ impl VideoDecoderSource {
     pub fn get_frame(&mut self) -> Option<(Duration, *mut std::ffi::c_void)> {
         #[cfg(target_os = "android")]
         {
-            self.inner.dequeue_frame()
+            self.inner.dequeue_frame(None, Duration::ZERO)
         }
         #[cfg(not(target_os = "android"))]
         None
+    }
+
+    /// Wait up to `timeout` for a decoded image for an OpenXR display refresh.
+    /// The buffer is valid until the next call to either frame getter.
+    pub fn get_frame_for_display(
+        &mut self,
+        vsync_time: Duration,
+        frame_interval: Duration,
+        timeout: Duration,
+    ) -> Option<(Duration, *mut std::ffi::c_void)> {
+        #[cfg(target_os = "android")]
+        {
+            self.inner
+                .dequeue_frame(Some((vsync_time, frame_interval)), timeout)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (vsync_time, frame_interval, timeout);
+            None
+        }
     }
 }
 

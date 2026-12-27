@@ -701,6 +701,156 @@ pub struct UpscalingConfig {
     pub upscale_factor: f32,
 }
 
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
+pub enum FrameGenerationAlgorithm {
+    #[schema(strings(display_name = "LSFG 4"))]
+    Lsfg4,
+    #[schema(strings(display_name = "LSFG 3.1"))]
+    Lsfg3,
+    #[schema(strings(display_name = "LSFG 3.1 Performance"))]
+    Lsfg3Performance,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
+pub enum FrameGenerationTarget {
+    HeadsetRefreshRate,
+    Custom(
+        #[schema(
+            flag = "real-time",
+            gui(slider(min = 10.0, max = 1000.0)),
+            suffix = " FPS"
+        )]
+        f32,
+    ),
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
+pub enum FrameGenerationMode {
+    Fixed {
+        #[schema(strings(
+            help = "Choose how many frames to stream per game frame. Use 2 for 60 to 120 FPS, or type a fractional value. 1 turns interpolation off."
+        ))]
+        #[schema(flag = "real-time", gui(slider(min = 1.0, max = 20.0, step = 0.5)))]
+        multiplier: f32,
+    },
+    Adaptive {
+        #[schema(strings(
+            help = "Aim for the headset refresh rate as game FPS changes. Choose Custom to aim for a lower rate and save GPU time."
+        ))]
+        #[schema(flag = "real-time")]
+        target: FrameGenerationTarget,
+    },
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
+pub enum FrameGenerationFlowScale {
+    Auto,
+    Percentage(#[schema(flag = "real-time", gui(slider(min = 25, max = 100)), suffix = "%")] u32),
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
+pub enum FrameGenerationOutputLimit {
+    Unlimited,
+    RefreshRate,
+    HalfRefreshRate,
+    ThirdRefreshRate,
+    QuarterRefreshRate,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
+pub enum FrameGenerationBaseLimit {
+    Off,
+    Auto,
+    Custom(#[schema(flag = "real-time", suffix = " FPS")] f32),
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+pub struct FrameGenerationConfig {
+    #[schema(strings(
+        help = "Start with LSFG 4. Try LSFG 3.1 if you see artifacts, or Performance if your GPU struggles to keep up."
+    ))]
+    #[schema(flag = "real-time")]
+    pub algorithm: FrameGenerationAlgorithm,
+
+    #[schema(strings(
+        help = "Adaptive streams at its target rate however fast the game runs. Fixed multiplies the game frame rate, and with a base FPS limit it also fills the gaps when the game falls behind."
+    ))]
+    #[schema(flag = "real-time")]
+    pub mode: FrameGenerationMode,
+
+    #[schema(strings(
+        help = "Sets the resolution used to track motion. Auto aims for 1080 pixels high after foveated encoding, rounded to the nearest 5% between 25% and 100%. Lower it to save GPU time or raise it for finer motion detail."
+    ))]
+    #[schema(flag = "real-time")]
+    pub flow_scale: FrameGenerationFlowScale,
+
+    #[schema(strings(
+        display_name = "UI detection",
+        help = "Keep text and other fixed displays steady as you turn your head. Turn off if moving objects appear stuck."
+    ))]
+    #[schema(flag = "real-time")]
+    pub ui_detection: bool,
+
+    #[schema(strings(
+        display_name = "UI threshold",
+        help = "LSFG 3.1 only. Adjust how readily the game interface is detected if text still wobbles or moving objects freeze."
+    ))]
+    #[schema(flag = "real-time", gui(slider(min = 0.0, max = 1.0, step = 0.01)))]
+    pub ui_threshold: f32,
+
+    #[schema(strings(
+        help = "Limit streamed FPS to the headset refresh rate or a fraction of it. Fixed mode ignores this setting when Base FPS limit is Off."
+    ))]
+    #[schema(flag = "real-time")]
+    pub output_limit: FrameGenerationOutputLimit,
+
+    #[schema(strings(
+        help = "Skip a late generated frame when this many newer frames are due. Raise this if brief slowdowns cause visible skips and you can tolerate more delay."
+    ))]
+    #[schema(flag = "real-time", gui(slider(min = 1, max = 15)), suffix = " frames")]
+    pub max_frame_latency: u32,
+
+    #[schema(strings(
+        display_name = "Base FPS limit",
+        help = "Auto keeps the game at a steady rate: half of the refresh rate in Adaptive mode, the output rate divided by the multiplier in Fixed mode. If the game cannot keep up, it gets the next lower steady rate, such as 40 instead of 60 FPS. Custom sets the highest rate yourself. Off never holds the game back, and Fixed mode then uses the full multiplier even above the headset refresh rate."
+    ))]
+    #[schema(flag = "real-time")]
+    pub base_fps_limit: FrameGenerationBaseLimit,
+
+    #[schema(strings(
+        help = "How many game frames may fall behind before the game has to wait. Leave at 0 for the lowest latency. Try 1 if the game stutters."
+    ))]
+    #[schema(flag = "real-time", gui(slider(min = 0, max = 2)))]
+    pub queue_target: u32,
+
+    #[schema(strings(
+        display_name = "GPU queued frames",
+        help = "Limit how far the game runs ahead of the GPU. Try 0 or 1 to reduce delay when the GPU is busy. Disable if game FPS drops."
+    ))]
+    #[schema(flag = "real-time", gui(slider(min = 0, max = 3)))]
+    pub gpu_queued_frames: Switch<u32>,
+
+    #[schema(strings(
+        display_name = "HDR",
+        help = "Allow interpolation when streaming in HDR. Turn off to send only real frames in HDR. SDR streams are unaffected."
+    ))]
+    #[schema(flag = "real-time")]
+    pub hdr: bool,
+
+    #[schema(strings(
+        help = "Press a shortcut such as Ctrl+Alt+F to turn frame generation on or off during play. Leave empty to disable the shortcut."
+    ))]
+    #[schema(flag = "real-time")]
+    pub toggle_hotkey: String,
+
+    #[schema(strings(
+        display_name = "Lossless.dll path",
+        help = "Leave empty to find Lossless Scaling through Steam. If it cannot be found, enter the path to Lossless.dll or its folder."
+    ))]
+    #[schema(flag = "real-time")]
+    pub lossless_dll_path: String,
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct VideoConfig {
     #[schema(flag = "real-time")]
@@ -744,6 +894,13 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     ))]
     #[schema(flag = "real-time")]
     pub enforce_server_frame_pacing: bool,
+
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        help = "Generate extra frames between game frames for smoother motion. Requires Lossless Scaling installed through Steam and adds up to one game frame of latency. Leave off if the game already reaches the headset refresh rate."
+    ))]
+    #[schema(flag = "real-time")]
+    pub frame_generation: Switch<FrameGenerationConfig>,
 
     #[schema(flag = "steamvr-restart")]
     pub encoder_config: EncoderConfig,
@@ -1765,6 +1922,46 @@ pub fn session_settings_default() -> SettingsDefault {
             max_buffering_frames: 2.0,
             buffering_history_weight: 0.90,
             enforce_server_frame_pacing: true,
+            frame_generation: SwitchDefault {
+                enabled: false,
+                content: FrameGenerationConfigDefault {
+                    algorithm: FrameGenerationAlgorithmDefault {
+                        variant: FrameGenerationAlgorithmDefaultVariant::Lsfg4,
+                    },
+                    mode: FrameGenerationModeDefault {
+                        variant: FrameGenerationModeDefaultVariant::Fixed,
+                        Fixed: FrameGenerationModeFixedDefault { multiplier: 2.0 },
+                        Adaptive: FrameGenerationModeAdaptiveDefault {
+                            target: FrameGenerationTargetDefault {
+                                variant: FrameGenerationTargetDefaultVariant::HeadsetRefreshRate,
+                                Custom: 120.0,
+                            },
+                        },
+                    },
+                    flow_scale: FrameGenerationFlowScaleDefault {
+                        variant: FrameGenerationFlowScaleDefaultVariant::Auto,
+                        Percentage: 65,
+                    },
+                    ui_detection: true,
+                    ui_threshold: 0.5,
+                    output_limit: FrameGenerationOutputLimitDefault {
+                        variant: FrameGenerationOutputLimitDefaultVariant::RefreshRate,
+                    },
+                    max_frame_latency: 3,
+                    base_fps_limit: FrameGenerationBaseLimitDefault {
+                        variant: FrameGenerationBaseLimitDefaultVariant::Auto,
+                        Custom: 60.0,
+                    },
+                    queue_target: 0,
+                    gpu_queued_frames: SwitchDefault {
+                        enabled: false,
+                        content: 1,
+                    },
+                    hdr: true,
+                    toggle_hotkey: String::new(),
+                    lossless_dll_path: String::new(),
+                },
+            },
             bitrate: BitrateConfigDefault {
                 gui_collapsed: false,
                 mode: BitrateModeDefault {

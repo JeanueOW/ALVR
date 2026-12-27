@@ -133,22 +133,22 @@ bool FrameRender::Startup() {
     m_viewport.TopLeftY = 0;
 
     // Left eye scissor
-    m_scissorL.bottom = 0.0f;
+    m_scissorL.top = 0;
     m_scissorL.left = 0.0f;
     m_scissorL.right = (float)Settings_Instance()->m_renderWidth / 2.0f;
-    m_scissorL.top = (float)Settings_Instance()->m_renderHeight;
+    m_scissorL.bottom = Settings_Instance()->m_renderHeight;
 
     // Right eye scissor
-    m_scissorR.bottom = 0.0f;
+    m_scissorR.top = 0;
     m_scissorR.left = (float)Settings_Instance()->m_renderWidth / 2.0f;
     m_scissorR.right = (float)Settings_Instance()->m_renderWidth;
-    m_scissorR.top = (float)Settings_Instance()->m_renderHeight;
+    m_scissorR.bottom = Settings_Instance()->m_renderHeight;
 
     // Final composition scissor
-    m_scissor.bottom = 0.0f;
+    m_scissor.top = 0;
     m_scissor.left = 0.0f;
     m_scissor.right = (float)Settings_Instance()->m_renderWidth;
-    m_scissor.top = (float)Settings_Instance()->m_renderHeight;
+    m_scissor.bottom = Settings_Instance()->m_renderHeight;
 
     //
     // Compile shaders
@@ -401,6 +401,7 @@ bool FrameRender::Startup() {
         m_pStagingTexture = m_ffr->GetOutputTexture();
     }
 
+    m_rgbTexture = m_pStagingTexture;
     if (m_outputYuv) {
         std::vector<uint8_t> lumaCSO(
             RGBTOYUV420_Y_CSO_PTR, RGBTOYUV420_Y_CSO_PTR + RGBTOYUV420_Y_CSO_LEN
@@ -476,7 +477,8 @@ bool FrameRender::RenderFrame(
     bool recentering,
     uint64_t targetTimestampNs,
     const std::string& message,
-    const std::string& debugText
+    const std::string& debugText,
+    FfiFoveatedEncodingParams* deferred
 ) {
     // Set render target
     m_pD3DRender->GetContext()->OMSetRenderTargets(1, m_pRenderTargetView.GetAddressOf(), NULL);
@@ -783,7 +785,14 @@ bool FrameRender::RenderFrame(
     }
 
     if (enableFFE) {
-        m_foveationParams = m_ffr->Render(targetTimestampNs);
+        (deferred ? *deferred : m_foveationParams) = m_ffr->Render(targetTimestampNs);
+    }
+
+    if (deferred) {
+        // Release composition inputs before the next frame binds them as render targets.
+        ID3D11ShaderResourceView* empty[2] = { };
+        m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, empty);
+        return true;
     }
 
     if (m_yuvPipeline) {
@@ -793,6 +802,14 @@ bool FrameRender::RenderFrame(
     m_pD3DRender->GetContext()->Flush();
 
     return true;
+}
+
+ID3D11Texture2D* FrameRender::ConvertToYuv(ID3D11ShaderResourceView* image) {
+    if (!m_yuvPipeline) {
+        return nullptr;
+    }
+    m_yuvPipeline->Render(image);
+    return m_pStagingTexture.Get();
 }
 
 ComPtr<ID3D11Texture2D> FrameRender::GetTexture() { return m_pStagingTexture; }

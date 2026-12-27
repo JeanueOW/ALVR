@@ -452,11 +452,29 @@ const NvEncInputFrame* NvEncoder::GetNextReferenceFrame()
     return &m_vReferenceFrames[i];
 }
 
-void NvEncoder::MapResources(uint32_t bfrIdx)
+void* NvEncoder::AddInput()
+{
+    AllocateInputBuffers(1);
+    return m_vInputFrames.back().inputPtr;
+}
+
+int NvEncoder::FindInput(const void *pInput) const
+{
+    for (size_t i = m_nEncoderBuffer; i < m_vInputFrames.size(); i++)
+    {
+        if (m_vInputFrames[i].inputPtr == pInput)
+        {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+void NvEncoder::MapResources(uint32_t bfrIdx, uint32_t inputIdx)
 {
     NV_ENC_MAP_INPUT_RESOURCE mapInputResource = { NV_ENC_MAP_INPUT_RESOURCE_VER };
 
-    mapInputResource.registeredResource = m_vRegisteredResources[bfrIdx];
+    mapInputResource.registeredResource = m_vRegisteredResources[inputIdx];
     NVENC_API_CALL(m_nvenc.nvEncMapInputResource(m_hEncoder, &mapInputResource));
     m_vMappedInputBuffers[bfrIdx] = mapInputResource.mappedResource;
 
@@ -468,7 +486,7 @@ void NvEncoder::MapResources(uint32_t bfrIdx)
     }
 }
 
-void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams)
+void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams, ContextLock &lock, int nInput)
 {
     vPacket.clear();
     if (!IsHWEncoderInitialized())
@@ -478,14 +496,16 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
 
     int bfrIdx = m_iToSend % m_nEncoderBuffer;
 
-    MapResources(bfrIdx);
+    MapResources(bfrIdx, nInput < 0 ? bfrIdx : nInput);
 
     NVENCSTATUS nvStatus = DoEncode(m_vMappedInputBuffers[bfrIdx], m_vBitstreamOutputBuffer[bfrIdx], pPicParams);
 
+    // Never hold the immediate context while waiting for a completion event or bitstream.
+    auto *context = lock.Unlock();
     if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT)
     {
         m_iToSend++;
-        GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
+        GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true, context);
     }
     else
     {
@@ -503,7 +523,7 @@ void NvEncoder::RunMotionEstimation(std::vector<uint8_t> &mvData)
 
     const uint32_t bfrIdx = m_iToSend % m_nEncoderBuffer;
 
-    MapResources(bfrIdx);
+    MapResources(bfrIdx, bfrIdx);
 
     NVENCSTATUS nvStatus = DoMotionEstimation(m_vMappedInputBuffers[bfrIdx], m_vMappedRefBuffers[bfrIdx], m_vMVDataOutputBuffer[bfrIdx]);
 
@@ -581,7 +601,7 @@ void NvEncoder::EndEncode(std::vector<std::vector<uint8_t>> &vPacket)
     GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, false);
 }
 
-void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer, std::vector<std::vector<uint8_t>> &vPacket, bool bOutputDelay)
+void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer, std::vector<std::vector<uint8_t>> &vPacket, bool bOutputDelay, ID3D11Multithread *context)
 {
     unsigned i = 0;
     int iEnd = bOutputDelay ? m_iToSend - m_nOutputDelay : m_iToSend;
@@ -616,6 +636,7 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer, 
 
         NVENC_API_CALL(m_nvenc.nvEncUnlockBitstream(m_hEncoder, lockBitstreamData.outputBitstream));
 
+        ContextLock lock(context);
         if (m_vMappedInputBuffers[m_iGot % m_nEncoderBuffer])
         {
             NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[m_iGot % m_nEncoderBuffer]));

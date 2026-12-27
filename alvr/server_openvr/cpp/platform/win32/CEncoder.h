@@ -3,7 +3,7 @@
 
 #include "shared/threadtools.h"
 
-#include "FrameRender.h"
+#include "FrameGeneration.h"
 #include "VideoEncoder.h"
 #include "VideoEncoderAMF.h"
 #include "VideoEncoderNVENC.h"
@@ -22,11 +22,6 @@
 
 using Microsoft::WRL::ComPtr;
 
-//----------------------------------------------------------------------------
-// Blocks on reading backbuffer from gpu, so WaitForPresent can return
-// as soon as we know rendering made it this frame.  This step of the pipeline
-// should run about 3ms per frame.
-//----------------------------------------------------------------------------
 class CEncoder : public CThread {
 public:
     CEncoder();
@@ -57,6 +52,8 @@ public:
 
     virtual void Stop();
 
+    std::unique_lock<std::mutex> LockPresent() { return std::unique_lock(m_presentMutex); }
+    FrameGeneration& Frames() { return *m_frames; }
     void NewFrameReady();
 
     void WaitForEncode();
@@ -68,9 +65,10 @@ public:
     void CaptureFrame();
 
 private:
-    CThreadEvent m_newFrameReady, m_encodeFinished;
+    std::mutex m_presentMutex;
+    std::unique_ptr<FrameGeneration> m_frames;
     std::shared_ptr<VideoEncoder> m_videoEncoder;
-    bool m_bExiting;
+
     uint64_t m_presentationTime;
     uint64_t m_targetTimestampNs;
 

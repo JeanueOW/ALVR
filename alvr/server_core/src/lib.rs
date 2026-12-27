@@ -168,6 +168,29 @@ pub fn settings() -> Settings {
     SESSION_MANAGER.read().settings().clone()
 }
 
+pub fn with_frame_generation<T>(
+    read: impl FnOnce(Option<&alvr_session::FrameGenerationConfig>, &str) -> T,
+) -> T {
+    let manager = SESSION_MANAGER.read();
+    read(
+        manager.settings().video.frame_generation.as_option(),
+        &manager
+            .session()
+            .session_settings
+            .video
+            .frame_generation
+            .content
+            .toggle_hotkey,
+    )
+}
+
+pub fn toggle_frame_generation() {
+    let mut manager = SESSION_MANAGER.write();
+    let mut session = manager.session_mut();
+    let enabled = &mut session.session_settings.video.frame_generation.enabled;
+    *enabled = !*enabled;
+}
+
 pub fn steamvr_hmd_init_config() -> SteamvrHmdInitConfig {
     SESSION_MANAGER
         .read()
@@ -511,23 +534,22 @@ impl ServerCoreContext {
         }
     }
 
-    pub fn report_present(&self, target_timestamp: Duration, offset: Duration) {
+    pub fn report_present(&self, target_timestamp: Duration, offset: Duration, hold: Duration) {
         dbg_server_core!("report_present");
 
         if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
-            stats.report_frame_present(target_timestamp, offset);
+            stats.report_frame_present(target_timestamp, offset, hold);
         }
 
         let session_manager_lock = SESSION_MANAGER.read();
+        // The generation queue reports its hold time for both real and interpolated frames.
         self.connection_context
             .bitrate_manager
             .lock()
             .report_frame_present(
-                &session_manager_lock
-                    .settings()
-                    .video
-                    .bitrate
-                    .adapt_to_framerate,
+                &session_manager_lock.settings().video.bitrate,
+                !hold.is_zero(),
+                Instant::now(),
             );
     }
 

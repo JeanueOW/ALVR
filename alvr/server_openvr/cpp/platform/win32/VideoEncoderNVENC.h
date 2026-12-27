@@ -20,6 +20,7 @@ public:
     void Shutdown();
     unsigned int GetCenterQualityBias() const { return m_centerQualityBias; }
 
+    ComPtr<ID3D11Texture2D> CreateInput() override;
     void Transmit(
         ID3D11Texture2D* pTexture,
         uint64_t presentationTime,

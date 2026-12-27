@@ -1,4 +1,5 @@
 mod foveated_encoding;
+mod frame_generation;
 mod graphics;
 mod props;
 mod tracking;
@@ -698,11 +699,12 @@ extern "C" fn report_composed(timestamp_ns: u64, offset_ns: u64) {
 }
 
 #[unsafe(export_name = "ReportPresent")]
-extern "C" fn report_present(timestamp_ns: u64, offset_ns: u64) {
+extern "C" fn report_present(timestamp_ns: u64, offset_ns: u64, hold_ns: u64) {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         context.report_present(
             Duration::from_nanos(timestamp_ns),
             Duration::from_nanos(offset_ns),
+            Duration::from_nanos(hold_ns),
         );
     }
 }

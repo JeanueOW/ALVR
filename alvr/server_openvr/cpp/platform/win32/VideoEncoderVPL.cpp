@@ -214,7 +214,10 @@ void VideoEncoderVPL::InitVplEncode() {
 }
 
 mfxFrameSurface1* VideoEncoderVPL::VplImportTexture(ID3D11Texture2D* texture) {
-    m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
+    {
+        ContextLock lock(m_sharedContext);
+        m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
+    }
 
     mfxSurfaceD3D11Tex2D extSurfD3D11 = {};
     extSurfD3D11.SurfaceInterface.Header.SurfaceType = MFX_SURFACE_TYPE_D3D11_TEX2D;

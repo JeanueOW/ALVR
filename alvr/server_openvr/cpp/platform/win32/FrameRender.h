@@ -54,11 +54,17 @@ public:
         bool recentering,
         uint64_t targetTimestampNs,
         const std::string& message,
-        const std::string& debugText
+        const std::string& debugText,
+        FfiFoveatedEncodingParams* deferred = nullptr
     );
     void GetEncodingResolution(uint32_t* width, uint32_t* height);
 
     ComPtr<ID3D11Texture2D> GetTexture();
+    ID3D11Texture2D* GetRgbTexture() const { return m_rgbTexture.Get(); }
+    // Returns the image in the YUV format of the encoder, null if that takes RGB.
+    ID3D11Texture2D* ConvertToYuv(ID3D11ShaderResourceView* image);
+    // They belong to the frame that is being encoded.
+    void SetFoveationParams(const FfiFoveatedEncodingParams& params) { m_foveationParams = params; }
     const FfiFoveatedEncodingParams& GetFoveationParams() const { return m_foveationParams; }
 
 private:
@@ -66,6 +72,7 @@ private:
     const bool m_outputYuv;
     FfiFoveatedEncodingParams m_foveationParams = { };
     ComPtr<ID3D11Texture2D> m_pStagingTexture;
+    ComPtr<ID3D11Texture2D> m_rgbTexture;
 
     ComPtr<ID3D11VertexShader> m_pVertexShader;
     ComPtr<ID3D11PixelShader> m_pPixelShader;

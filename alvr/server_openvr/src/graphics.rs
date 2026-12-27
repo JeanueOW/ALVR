@@ -1,3 +1,9 @@
+static FRAME_GENERATION_WARP_CSO: &[u8] =
+    include_bytes!("../cpp/platform/win32/FrameGenerationWarp.cso");
+static FRAME_GENERATION_MOTION_CSO: &[u8] =
+    include_bytes!("../cpp/platform/win32/FrameGenerationMotion.cso");
+static FRAME_GENERATION_COMPOSE_CSO: &[u8] =
+    include_bytes!("../cpp/platform/win32/FrameGenerationCompose.cso");
 static FRAME_RENDER_VS_CSO: &[u8] = include_bytes!("../cpp/platform/win32/FrameRenderVS.cso");
 static FRAME_RENDER_PS_CSO: &[u8] = include_bytes!("../cpp/platform/win32/FrameRenderPS.cso");
 static QUAD_SHADER_CSO: &[u8] = include_bytes!("../cpp/platform/win32/QuadVertexShader.cso");
@@ -19,6 +25,12 @@ static RGBTOYUV420_SHADER_COMP_SPV: &[u8] =
 
 pub fn initialize_shaders() {
     unsafe {
+        crate::FRAME_GENERATION_WARP_CSO_PTR = FRAME_GENERATION_WARP_CSO.as_ptr();
+        crate::FRAME_GENERATION_WARP_CSO_LEN = FRAME_GENERATION_WARP_CSO.len() as _;
+        crate::FRAME_GENERATION_MOTION_CSO_PTR = FRAME_GENERATION_MOTION_CSO.as_ptr();
+        crate::FRAME_GENERATION_MOTION_CSO_LEN = FRAME_GENERATION_MOTION_CSO.len() as _;
+        crate::FRAME_GENERATION_COMPOSE_CSO_PTR = FRAME_GENERATION_COMPOSE_CSO.as_ptr();
+        crate::FRAME_GENERATION_COMPOSE_CSO_LEN = FRAME_GENERATION_COMPOSE_CSO.len() as _;
         crate::FRAME_RENDER_VS_CSO_PTR = FRAME_RENDER_VS_CSO.as_ptr();
         crate::FRAME_RENDER_VS_CSO_LEN = FRAME_RENDER_VS_CSO.len() as _;
         crate::FRAME_RENDER_PS_CSO_PTR = FRAME_RENDER_PS_CSO.as_ptr();

@@ -175,6 +175,12 @@ public:
 
 // bindings for Rust
 
+const unsigned char* FRAME_GENERATION_WARP_CSO_PTR;
+unsigned int FRAME_GENERATION_WARP_CSO_LEN;
+const unsigned char* FRAME_GENERATION_MOTION_CSO_PTR;
+unsigned int FRAME_GENERATION_MOTION_CSO_LEN;
+const unsigned char* FRAME_GENERATION_COMPOSE_CSO_PTR;
+unsigned int FRAME_GENERATION_COMPOSE_CSO_LEN;
 const unsigned char* FRAME_RENDER_VS_CSO_PTR;
 unsigned int FRAME_RENDER_VS_CSO_LEN;
 const unsigned char* FRAME_RENDER_PS_CSO_PTR;

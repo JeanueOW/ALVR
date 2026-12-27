@@ -111,6 +111,14 @@ void VideoEncoderNVENC::Shutdown() {
     }
 }
 
+ComPtr<ID3D11Texture2D> VideoEncoderNVENC::CreateInput() {
+    // With B-frames an input stays in use after Transmit.
+    if (m_NvNecoder->GetEncoderBufferCount() > 1) {
+        return nullptr;
+    }
+    return static_cast<ID3D11Texture2D*>(m_NvNecoder->AddInput());
+}
+
 void VideoEncoderNVENC::Transmit(
     ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
 ) {
@@ -134,11 +142,15 @@ void VideoEncoderNVENC::Transmit(
 
     std::vector<std::vector<uint8_t>> vPacket;
 
-    const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
+    ContextLock lock(m_sharedContext);
+    const int input = m_NvNecoder->FindInput(pTexture);
+    if (input < 0) {
+        const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
 
-    ID3D11Texture2D* pInputTexture
-        = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
-    m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+        ID3D11Texture2D* pInputTexture
+            = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
+        m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+    }
 
     NV_ENC_PIC_PARAMS picParams = {};
     if (insertIDR) {
@@ -146,7 +158,7 @@ void VideoEncoderNVENC::Transmit(
         picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
     }
     if (m_centerQualityBias) {
-        // WaitForEncode keeps the texture and its uploaded centers together until Transmit returns.
+        // The centers belong to this output, even if composition has moved on.
         const auto& foveation = m_frameRender->GetFoveationParams();
         const auto& shifts = foveation.centerShifts;
         if (m_qpDeltaMap.empty() || memcmp(m_lastCenterShifts, shifts, sizeof(shifts)) != 0) {
@@ -156,7 +168,7 @@ void VideoEncoderNVENC::Transmit(
         picParams.qpDeltaMap = m_qpDeltaMap.data();
         picParams.qpDeltaMapSize = static_cast<uint32_t>(m_qpDeltaMap.size());
     }
-    m_NvNecoder->EncodeFrame(vPacket, &picParams);
+    m_NvNecoder->EncodeFrame(vPacket, &picParams, lock, input);
 
     for (std::vector<uint8_t>& packet : vPacket) {
         uint8_t* buf = packet.data();

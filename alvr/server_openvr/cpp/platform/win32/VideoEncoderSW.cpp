@@ -283,7 +283,10 @@ HRESULT VideoEncoderSW::SetupStagingTexture(ID3D11Texture2D* pTexture) {
 }
 
 HRESULT VideoEncoderSW::CopyTexture(ID3D11Texture2D* pTexture) {
-    m_d3dRender->GetContext()->CopyResource(m_stagingTex.Get(), pTexture);
+    {
+        ContextLock lock(m_sharedContext);
+        m_d3dRender->GetContext()->CopyResource(m_stagingTex.Get(), pTexture);
+    }
     return m_d3dRender->GetContext()->Map(
         m_stagingTex.Get(), 0, D3D11_MAP_READ, 0, &m_stagingTexMap
     );

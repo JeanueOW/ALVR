@@ -32,7 +32,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+fn use_display_clock(platform: Platform) -> bool {
+    matches!(platform, Platform::Quest3 | Platform::Quest3S)
+}
 
 pub struct ParsedStreamConfig {
     pub view_resolution: UVec2,
@@ -100,6 +102,7 @@ pub struct StreamContext {
     view_reference_space: Arc<xr::Space>,
     swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
     last_good_video_frame_metadata: VideoFrameMetadata,
+    swapchains_ready: bool,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
     config: ParsedStreamConfig,
@@ -248,6 +251,7 @@ impl StreamContext {
                 view_params: [ViewParams::DUMMY; 2],
                 foveation_center_shifts: None,
             },
+            swapchains_ready: false,
             input_thread: None,
             input_thread_running,
             config,
@@ -345,6 +349,9 @@ impl StreamContext {
     }
 
     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
+        if self.config.passthrough != config.passthrough {
+            self.swapchains_ready = false;
+        }
         self.config.passthrough = config.passthrough.clone();
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
     }
@@ -354,125 +361,108 @@ impl StreamContext {
         frame_interval: Duration,
         vsync_time: Duration,
     ) -> (ProjectionLayerBuilder<'_>, Duration) {
-        let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
-        let frame_poll_deadline = Instant::now()
-            + Duration::from_secs_f32(
-                frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
-            );
-        let mut frame_result = None;
-        if let Some((_, source)) = &mut self.decoder {
-            while frame_result.is_none() && Instant::now() < frame_poll_deadline {
-                frame_result = source.get_frame();
-                thread::sleep(Duration::from_micros(500));
+        let display_clock = use_display_clock(self.core_context.platform());
+        let timeout = if display_clock {
+            // Leave time for both eyes, even when xrWaitFrame returned late. The decoder
+            // wakes us immediately on image availability. Never wait for a second image.
+            let budget = frame_interval / 3;
+            crate::xr_runtime_now(self.xr_session.instance())
+                .map(|now| {
+                    vsync_time
+                        .saturating_sub(crate::from_xr_time(now))
+                        .saturating_sub(frame_interval * 3 / 4)
+                        .min(budget)
+                })
+                .unwrap_or(budget)
+        } else {
+            frame_interval.mul_f32(0.8)
+        };
+        let frame = self.decoder.as_mut().and_then(|(_, source)| {
+            source.get_frame_for_display(vsync_time, frame_interval, timeout)
+        });
+        let mut timestamp = vsync_time;
+        let mut buffer_ptr = ptr::null_mut();
+        if let Some((ts, buffer)) = frame {
+            let metadata = self.core_context.report_compositor_start(ts);
+            if let Some(metadata) = metadata {
+                self.last_good_video_frame_metadata = VideoFrameMetadata {
+                    foveation_center_shifts: metadata
+                        .foveation_center_shifts
+                        .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                    ..metadata
+                };
+            }
+            // Never put a new texture under an older pose on Quest. Timewarp needs
+            // the exact projection that produced the pixels it is sampling.
+            if metadata.is_some() || !display_clock {
+                timestamp = ts;
+                buffer_ptr = buffer;
             }
         }
-
-        let (timestamp, frame_metadata, buffer_ptr) =
-            if let Some((timestamp, buffer_ptr)) = frame_result {
-                if let Some(metadata) = self.core_context.report_compositor_start(timestamp) {
-                    self.last_good_video_frame_metadata = VideoFrameMetadata {
-                        foveation_center_shifts: metadata
-                            .foveation_center_shifts
-                            .or(self.last_good_video_frame_metadata.foveation_center_shifts),
-                        ..metadata
-                    };
-                }
-
-                // Keep displaying new images even when their metadata is unavailable.
-                (timestamp, self.last_good_video_frame_metadata, buffer_ptr)
-            } else {
-                (
-                    vsync_time,
-                    self.last_good_video_frame_metadata,
-                    ptr::null_mut(),
-                )
-            };
-        let view_params = frame_metadata.view_params;
-
-        let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
-        let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
-
-        self.swapchains[0]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-        self.swapchains[1]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-
-        let (flags, maybe_views) = self
-            .xr_session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                xr_vsync_time,
-                &self.stage_reference_space,
-            )
-            .unwrap();
-
-        let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
-            maybe_views
+        let frame_metadata = self.last_good_video_frame_metadata;
+        let input_view_params = frame_metadata.view_params;
+        let mut output_view_params = input_view_params;
+        // xrEndFrame specifies when to display the layer. The layer itself describes
+        // the source pose, which may be older or shared by an interpolated pair.
+        let openxr_display_time = if display_clock || self.use_custom_reprojection {
+            vsync_time
         } else {
-            vec![crate::default_view(), crate::default_view()]
+            timestamp.max(vsync_time.saturating_sub(Duration::from_secs(1)))
         };
 
-        // The poses and FoVs we received from the PC runtime, which may differ and/or include
-        // altered FoVs based on settings and view conversions done for canting.
-        let input_view_params = view_params;
-        let mut output_view_params = input_view_params;
-        // Avoid passing invalid timestamp to runtime.
-        // `timestamp` is generally a current vsync time, but may be repeated if frames are
-        // dropped. Some runtimes dislike it if the timestamp is repeated for too long, so after
-        // one second we begin presenting a lagged vsync time instead.
-        let mut openxr_display_time =
-            Duration::max(timestamp, vsync_time.saturating_sub(Duration::from_secs(1)));
+        // OpenXR uses the last released image for each swapchain. On a missed frame
+        // submit the same stereo pair and pose again for native timewarp, without a
+        // second full resolution reconstruction pass.
+        if !display_clock || !self.swapchains_ready || !buffer_ptr.is_null() {
+            let indices = self
+                .swapchains
+                .each_mut()
+                .map(|chain| chain.acquire_image().unwrap());
+            for chain in &mut self.swapchains {
+                chain.wait_image(xr::Duration::INFINITE).unwrap();
+            }
 
-        // (shinyquagsire23) I don't entirely trust runtimes to implement CompositionLayerProjectionView
-        // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
-        // Ex: YVR/PFDMR has issues with aspect ratio mismatches and passthrough compositing.
-        if self.use_custom_reprojection {
-            output_view_params = [
-                ViewParams {
-                    pose: crate::from_xr_pose(current_headset_views[0].pose),
-                    fov: crate::from_xr_fov(current_headset_views[0].fov),
-                },
-                ViewParams {
-                    pose: crate::from_xr_pose(current_headset_views[1].pose),
-                    fov: crate::from_xr_fov(current_headset_views[1].fov),
-                },
-            ];
-
-            openxr_display_time = vsync_time;
-        }
-
-        self.renderer.render(
-            buffer_ptr,
-            [
-                StreamViewParams {
-                    swapchain_index: left_swapchain_idx,
-                    input_view_params: input_view_params[0],
-                    output_view_params: output_view_params[0],
-                },
-                StreamViewParams {
-                    swapchain_index: right_swapchain_idx,
-                    input_view_params: input_view_params[1],
-                    output_view_params: output_view_params[1],
-                },
-            ],
-            self.config.passthrough.as_ref(),
-            frame_metadata
-                .foveation_center_shifts
-                .map(|centers| centers.map(Vec2::from_array)),
-        );
-
-        self.swapchains[0].release_image().unwrap();
-        self.swapchains[1].release_image().unwrap();
-
-        if !buffer_ptr.is_null()
-            && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
-        {
-            self.core_context.report_submit(
-                timestamp,
-                vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),
+            // YVR/PFDMR needs explicit reprojection for aspect ratio and passthrough.
+            if self.use_custom_reprojection {
+                let (flags, views) = self
+                    .xr_session
+                    .locate_views(
+                        xr::ViewConfigurationType::PRIMARY_STEREO,
+                        crate::to_xr_time(vsync_time),
+                        &self.stage_reference_space,
+                    )
+                    .unwrap();
+                if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+                    output_view_params = std::array::from_fn(|i| ViewParams {
+                        pose: crate::from_xr_pose(views[i].pose),
+                        fov: crate::from_xr_fov(views[i].fov),
+                    });
+                }
+            }
+            self.renderer.render(
+                buffer_ptr,
+                std::array::from_fn(|i| StreamViewParams {
+                    swapchain_index: indices[i],
+                    input_view_params: input_view_params[i],
+                    output_view_params: output_view_params[i],
+                }),
+                self.config.passthrough.as_ref(),
+                frame_metadata
+                    .foveation_center_shifts
+                    .map(|centers| centers.map(Vec2::from_array)),
             );
+            for chain in &mut self.swapchains {
+                chain.release_image().unwrap();
+            }
+            self.swapchains_ready = true;
+            if !buffer_ptr.is_null()
+                && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
+            {
+                self.core_context.report_submit(
+                    timestamp,
+                    vsync_time.saturating_sub(crate::from_xr_time(xr_now)),
+                );
+            }
         }
 
         let rect = xr::Rect2Di {
@@ -554,6 +544,7 @@ fn stream_input_loop(
 
     let mut deadline = Instant::now();
     let frame_interval = Duration::from_secs_f32(1.0 / refresh_rate);
+    let display_clock = use_display_clock(core_ctx.platform());
     while running.value() {
         let int_ctx_lock = interaction_ctx.read();
         let int_ctx = &*int_ctx_lock;
@@ -659,13 +650,11 @@ fn stream_input_loop(
 
         drop(int_ctx_lock);
 
-        // Even though the server is already adding the motion-to-photon latency, here we use
-        // target_time as the poll_timestamp to compensate for the fact that video frames are sent
-        // with the poll timestamp instead of the vsync time. This is to ensure correctness when
-        // submitting frames to OpenXR. This won't cause any desync with the server because no time
-        // sync step is performed between client and server.
+        // The server predicts from the sample by its measured motion-to-photon delay.
+        // A varying prediction offset must not change the spacing between samples used
+        // for interpolation. Older clients/runtimes use this timestamp for display too.
         core_ctx.send_tracking(TrackingData {
-            poll_timestamp: target_time,
+            poll_timestamp: if display_clock { now } else { target_time },
             device_motions,
             hand_skeletons: [
                 left_hand_data.skeleton_joints,

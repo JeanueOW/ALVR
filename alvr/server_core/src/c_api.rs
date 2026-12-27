@@ -568,6 +568,7 @@ pub extern "C" fn alvr_report_present(timestamp_ns: u64, offset_ns: u64) {
         context.report_present(
             Duration::from_nanos(timestamp_ns),
             Duration::from_nanos(offset_ns),
+            Duration::ZERO,
         );
     }
 }

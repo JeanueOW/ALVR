@@ -15,6 +15,9 @@ function Build-Shader($output, $profile, $entry = 'main', $source = "$PSScriptRo
 }
 
 Write-Host "Using $fxc"
+Build-Shader FrameGenerationWarp cs_5_0
+Build-Shader FrameGenerationMotion cs_5_0 Motion "$PSScriptRoot\shader\FrameGenerationCompose.hlsl"
+Build-Shader FrameGenerationCompose cs_5_0 Compose
 Build-Shader FrameRenderVS vs_5_0 VS
 Build-Shader FrameRenderPS ps_5_0 PS
 Build-Shader QuadVertexShader vs_5_0 main "$win32\d3d-render-utils\QuadVertexShader.hlsl"

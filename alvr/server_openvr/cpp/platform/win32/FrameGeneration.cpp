@@ -1,0 +1,1177 @@
+#include "FrameGeneration.h"
+#include "ContextLock.h"
+#include "VideoEncoder.h"
+#include "alvr_server/IDRScheduler.h"
+#include "alvr_server/Logger.h"
+#include "lsfg/clock.hpp"
+#include "lsfg/core.hpp"
+#include "lsfg/pacer.hpp"
+#include "lsfg/steam.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
+#include <future>
+#include <optional>
+#include <utility>
+#include <winternl.h>
+
+#include <d3dkmthk.h>
+
+#pragma comment(lib, "gdi32.lib")
+
+using namespace std::chrono_literals;
+
+namespace {
+using Config = FfiFrameGenerationConfig;
+using Matrix = vr::HmdMatrix34_t;
+
+bool SameOptions(const Config& a, const Config& b) {
+    return a.enabled == b.enabled && a.algorithm == b.algorithm && a.adaptive == b.adaptive
+        && a.multiplier == b.multiplier && a.targetFps == b.targetFps && a.flowScale == b.flowScale
+        && a.uiDetection == b.uiDetection && a.uiThreshold == b.uiThreshold
+        && a.syncInterval == b.syncInterval && a.maxFrameLatency == b.maxFrameLatency
+        && a.baseFpsLimit == b.baseFpsLimit && a.queueTarget == b.queueTarget
+        && a.gpuQueuedFrames == b.gpuQueuedFrames && a.hdr == b.hdr
+        && strcmp(a.dllPath, b.dllPath) == 0;
+}
+
+bool HotkeyDown(const Config& config) {
+    auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+    if (!config.toggleKey || !down(config.toggleKey))
+        return false;
+    unsigned modifiers = down(VK_CONTROL) | down(VK_MENU) << 1 | down(VK_SHIFT) << 2
+        | (down(VK_LWIN) || down(VK_RWIN)) << 3;
+    return modifiers == config.toggleModifiers;
+}
+
+void Check(HRESULT hr, const char* reason) {
+    if (FAILED(hr))
+        throw lsfg::Status { hr, reason };
+}
+void Check(lsfg::Status status) {
+    if (!status)
+        throw status;
+}
+
+struct Views {
+    vr::HmdRect2_t proj[2];
+    Matrix eye[2];
+};
+
+struct WarpConstants {
+    struct Eye {
+        DirectX::XMFLOAT3X4 rotation;
+        vr::HmdRect2_t tangents;
+        float oldShift[2], newShift[2];
+    } eyes[2];
+    float eyeSize[2], ratio[2], center[2], edge[2];
+    unsigned detectUI, linearInput, foveated, padding;
+};
+static_assert(sizeof(WarpConstants) == 208);
+
+struct ComposeConstants {
+    float size[2], phase, flowScale;
+    unsigned linearInput, padding[3];
+};
+static_assert(sizeof(ComposeConstants) == 32);
+
+DirectX::XMMATRIX Rotation(const Matrix& pose) {
+    using namespace DirectX;
+    const auto& r = pose.m;
+    // A compositor may supply an empty eye transform for a parallel display.
+    if (r[0][0] == 0 && r[0][1] == 0 && r[0][2] == 0)
+        return XMMatrixIdentity();
+    return XMMatrixSet(
+        r[0][0],
+        r[0][1],
+        r[0][2],
+        0,
+        r[1][0],
+        r[1][1],
+        r[1][2],
+        0,
+        r[2][0],
+        r[2][1],
+        r[2][2],
+        0,
+        0,
+        0,
+        0,
+        1
+    );
+}
+
+struct Image {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11ShaderResourceView> input, output;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    Matrix pose { };
+    FfiFoveatedEncodingParams params { };
+    uint64_t timestamp = 0;
+    double arrival = 0;
+    double refresh = 0; // The game started this frame then.
+
+    Image(ID3D11Device* device, D3D11_TEXTURE2D_DESC desc, bool writable) {
+        const bool srgb = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        if (srgb)
+            desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        if (writable && desc.Format == DXGI_FORMAT_R16G16B16A16_UNORM)
+            desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (writable ? D3D11_BIND_UNORDERED_ACCESS : 0);
+        desc.MiscFlags = 0;
+        Check(device->CreateTexture2D(&desc, nullptr, &texture), "Cannot allocate frame texture");
+        D3D11_SHADER_RESOURCE_VIEW_DESC view { };
+        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        view.Texture2D.MipLevels = 1;
+        view.Format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM : desc.Format;
+        Check(
+            device->CreateShaderResourceView(texture.Get(), &view, &input), "Cannot create RGB view"
+        );
+        if (writable) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC target { };
+            target.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            target.Format = view.Format;
+            Check(
+                device->CreateUnorderedAccessView(texture.Get(), &target, &uav),
+                "Cannot create interpolation target"
+            );
+        }
+        if (srgb) {
+            view.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            Check(
+                device->CreateShaderResourceView(texture.Get(), &view, &output),
+                "Cannot create sRGB view"
+            );
+        } else
+            output = input;
+    }
+};
+
+// Takes the time until the GPU has finished a frame. The encoder thread is usually busy then.
+struct Stopwatch {
+    lsfg::Event finished;
+    double begin = 0;
+    std::atomic<double> cost = 0;
+    std::atomic<bool> running = false;
+    PTP_WAIT wait = CreateThreadpoolWait(
+        [](PTP_CALLBACK_INSTANCE, void* self, PTP_WAIT, TP_WAIT_RESULT) {
+            auto& watch = *static_cast<Stopwatch*>(self);
+            watch.cost = lsfg::now() - watch.begin;
+            watch.running = false;
+        },
+        this,
+        nullptr
+    );
+
+    ~Stopwatch() {
+        if (wait) {
+            SetThreadpoolWait(wait, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(wait, TRUE);
+            CloseThreadpoolWait(wait);
+        }
+    }
+
+    void Start(ID3D11Fence* fence, uint64_t value, double time) {
+        // Frames overlap on a busy GPU. The older one is still being timed then.
+        if (!wait || running.exchange(true))
+            return;
+        begin = time;
+        SetThreadpoolWait(wait, finished.value, nullptr);
+        fence->SetEventOnCompletion(value, finished.value);
+    }
+};
+
+// The part of the time that the GPU worked for all programs together, measured once a second
+class GpuLoad {
+    LUID adapter { };
+    double time = 0, busy = 0;
+    LONGLONG total = 0, ours = 0;
+
+    // in 100 ns, 0 if unknown
+    LONGLONG Running(D3DKMT_QUERYSTATISTICS_TYPE type) const {
+        // The first engine does the 3D and compute work.
+        D3DKMT_QUERYSTATISTICS query { };
+        query.Type = type;
+        query.AdapterLuid = adapter;
+        query.hProcess = GetCurrentProcess();
+        if (D3DKMTQueryStatistics(&query) < 0)
+            return 0;
+        const auto& result = query.QueryResult;
+        return type == D3DKMT_QUERYSTATISTICS_NODE
+            ? result.NodeInformation.GlobalInformation.RunningTime.QuadPart
+            : result.ProcessNodeInformation.RunningTime.QuadPart;
+    }
+
+public:
+    explicit GpuLoad(ID3D11Device* device) {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> owner;
+        DXGI_ADAPTER_DESC desc { };
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))
+            && SUCCEEDED(dxgi->GetAdapter(&owner)) && SUCCEEDED(owner->GetDesc(&desc)))
+            adapter = desc.AdapterLuid;
+    }
+    // Returns 0 if unknown. Windows counts too much for this program while the GPU has nothing else
+    // to do, so own is what it needs at most.
+    double Get(double now, double own) {
+        if (now - time < 1000)
+            return busy;
+        const auto oldTotal = std::exchange(total, Running(D3DKMT_QUERYSTATISTICS_NODE));
+        const auto oldOurs = std::exchange(ours, Running(D3DKMT_QUERYSTATISTICS_PROCESS_NODE));
+        const double unit = 1e4 * (now - time);
+        busy = oldTotal && total > oldTotal
+            ? (total - oldTotal - (ours - oldOurs)) / unit + std::min((ours - oldOurs) / unit, own)
+            : 0;
+        time = now;
+        return busy;
+    }
+};
+
+// Timing of each game frame, kept next to session.json. It tells whether the game, the GPU or the
+// encoder caused a stutter that was seen in the headset.
+class TimingLog {
+    static constexpr unsigned LIMIT = 300'000;
+    std::unique_ptr<FILE, decltype(&fclose)> file { nullptr, fclose };
+    unsigned rows = 0;
+
+public:
+    // What the encoder thread did since the last row
+    struct Sent {
+        double late = 0, encode = 0;
+        unsigned skipped = 0;
+    };
+
+    void Open(const char* title) {
+        if (!file && g_sessionPath && rows < LIMIT) {
+            const std::string_view session = g_sessionPath;
+            auto path = std::filesystem::path(std::u8string(session.begin(), session.end()));
+            path.replace_filename(L"frame_generation_timing.csv");
+            // Start anew with each stream, continue when frame generation is turned on again.
+            FILE* handle = _wfsopen(path.c_str(), rows ? L"a" : L"w", _SH_DENYWR);
+            if (!handle)
+                return;
+            file.reset(handle);
+            setvbuf(handle, nullptr, _IOFBF, 1 << 16);
+        }
+        if (file)
+            fprintf(
+                file.get(),
+                "# %s\narrival_ms,game_latency_ms,game_interval_ms,missed_refreshes,slots,images,"
+                "delay_ms,gpu_ms,gpu_busy,cpu_ms,late_ms,encode_ms,skipped\n",
+                title
+            );
+    }
+    void
+    Row(double arrival,
+        double latency,
+        double interval,
+        unsigned missed,
+        double slots,
+        size_t images,
+        double delay,
+        double gpu, // of the last frame that has finished since the row before, else 0
+        double busy,
+        double cpu, // from the arrival until the GPU had all of the work
+        const Sent& sent) {
+        if (file && ++rows <= LIMIT)
+            fprintf(
+                file.get(),
+                "%.2f,%.2f,%.2f,%u,%.3g,%zu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u\n",
+                arrival,
+                latency,
+                interval,
+                missed,
+                slots,
+                images,
+                delay,
+                gpu,
+                busy,
+                cpu,
+                sent.late,
+                sent.encode,
+                sent.skipped
+            );
+    }
+    void Close() { file.reset(); }
+};
+
+// The images wait for a slow GPU, but not longer than this many ms. The game has to run at a lower
+// rate then.
+constexpr double MOST_GPU_TIME = 25;
+
+struct Generator {
+    Config config;
+    D3D11_TEXTURE2D_DESC rgb;
+    double refresh, output = 0; // FPS. Without an output limit each game frame gets the multiplier.
+    float scale;
+    bool foveated, linear;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext4> context;
+    ComPtr<ID3D11Multithread> shared;
+    ComPtr<ID3D11Fence> frameFence, imageFence; // count what the GPU has finished
+    ComPtr<ID3D11ComputeShader> warp, motion, compose;
+    ComPtr<ID3D11Buffer> constants, composeConstants;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11ShaderResourceView> motionInput;
+    ComPtr<ID3D11UnorderedAccessView> motionOutput;
+    std::unique_ptr<lsfg::FrameGenerator> engine;
+    std::unique_ptr<Image> warped, guide, generated;
+    ID3D11ShaderResourceView* turned = nullptr; // The previous image in the current orientation
+    std::array<std::unique_ptr<Image>, 2> ring;
+    Image* previous = nullptr;
+    lsfg::Timer timer;
+    lsfg::Pacer pacer;
+    lsfg::Cadence cadence;
+    lsfg::Cost processing;
+    GpuLoad load;
+    Stopwatch stopwatch;
+    bool previousPrepared = false;
+    unsigned missed = 0; // Refreshes since the last game frame
+    uint64_t frameCount = 0, imageCount = 0; // given to the GPU
+    std::atomic<bool> failed = false;
+
+    Generator(
+        const Config& options,
+        CD3DRender& render,
+        ID3D11Texture2D& source,
+        double hz,
+        bool hdr,
+        bool ffr
+    )
+        : config(options)
+        , refresh(hz)
+        , foveated(ffr)
+        , device(render.GetDevice())
+        , load(render.GetDevice()) {
+        namespace fs = std::filesystem;
+        const auto& path = config.dllPath;
+        fs::path dll = *path ? fs::path(std::u8string(path, path + strlen(path)))
+                             : lsfg::steam::installed_dll();
+        std::error_code ec;
+        if (fs::is_directory(dll, ec))
+            dll /= L"Lossless.dll";
+        lsfg::ShaderPack pack;
+        Check(pack.load(dll));
+        source.GetDesc(&rgb);
+        linear = rgb.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && !hdr && !ffr;
+        SetRates();
+        scale = config.flowScale ? config.flowScale
+                                 : std::clamp(std::round(21600.f / rgb.Height) * 0.05f, 0.25f, 1.f);
+        auto format = rgb.Format;
+        if (format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+            format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (format == DXGI_FORMAT_R16G16B16A16_UNORM)
+            format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        lsfg::GeneratorDesc desc { rgb.Width,
+                                   rgb.Height,
+                                   format,
+                                   linear ? lsfg::InputEncoding::ScRgbSdrRange
+                                          : lsfg::InputEncoding::Sdr,
+                                   static_cast<lsfg::Algorithm>(config.algorithm),
+                                   scale,
+                                   config.uiDetection,
+                                   config.uiThreshold };
+        Check(lsfg::FrameGenerator::build(device.Get(), pack, desc, engine));
+        ComPtr<ID3D11Device5> device5;
+        Check(device.As(&device5), "D3D11 fences are unavailable");
+        auto createFence = [&](ComPtr<ID3D11Fence>& fence) {
+            Check(
+                device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)),
+                "Cannot create frame fence"
+            );
+        };
+        createFence(frameFence);
+        createFence(imageFence);
+        Check(
+            render.GetContext()->QueryInterface(IID_PPV_ARGS(&context)), "D3D11.4 is unavailable"
+        );
+        Check(context.As(&shared), "Cannot share the D3D11 context");
+        Check(
+            shared->GetMultithreadProtected() && timer.value ? S_OK : E_FAIL,
+            "D3D11 threading or high resolution timer unavailable"
+        );
+        Check(
+            device->CreateComputeShader(
+                FRAME_GENERATION_WARP_CSO_PTR, FRAME_GENERATION_WARP_CSO_LEN, nullptr, &warp
+            ),
+            "Cannot create head rotation shader"
+        );
+        D3D11_BUFFER_DESC buffer { };
+        buffer.ByteWidth = sizeof(WarpConstants);
+        buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        Check(
+            device->CreateBuffer(&buffer, nullptr, &constants), "Cannot create head rotation buffer"
+        );
+        D3D11_SAMPLER_DESC sample { };
+        sample.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sample.AddressU = sample.AddressV = sample.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sample.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sample.MaxLOD = D3D11_FLOAT32_MAX;
+        Check(device->CreateSamplerState(&sample, &sampler), "Cannot create head rotation sampler");
+        for (auto& slot : ring)
+            slot = std::make_unique<Image>(device.Get(), rgb, false);
+        warped = std::make_unique<Image>(device.Get(), rgb, true);
+        generated = std::make_unique<Image>(device.Get(), rgb, true);
+        // The thresholds of the composition are made for SDR.
+        if (engine->motion()[0] && !hdr)
+            CreateComposition();
+    }
+
+    // Every slot of the output gets an image. The game runs at a whole fraction of that rate, so
+    // that all of its frames are among them.
+    void SetRates() {
+        const double cap = config.syncInterval ? refresh / config.syncInterval : 0;
+        double limit = std::min<double>(config.baseFpsLimit, refresh);
+        if (config.adaptive) {
+            output = config.targetFps ? config.targetFps : refresh;
+        } else {
+            if (limit < 0)
+                limit = (cap ? cap : refresh) / config.multiplier;
+            output = limit * config.multiplier;
+        }
+        if (!output)
+            return;
+        if (cap)
+            output = std::min(output, cap);
+        // SteamVR must not run faster than the headset.
+        const double shortest = std::max(1., output / refresh);
+        // Half the refresh rate leaves the GPU time for the images in between.
+        const double steps = limit > 0 ? output / limit
+            : limit < 0                ? std::ceil(2 * output / refresh - 0.01)
+                                       : 1;
+        cadence
+            = { 1000 / output, std::max(steps, shortest), std::ceil(shortest - 0.01), limit != 0 };
+    }
+
+    void CreateComposition() {
+        const char* reason = "Cannot create composition shader";
+        Check(
+            device->CreateComputeShader(
+                FRAME_GENERATION_MOTION_CSO_PTR, FRAME_GENERATION_MOTION_CSO_LEN, nullptr, &motion
+            ),
+            reason
+        );
+        Check(
+            device->CreateComputeShader(
+                FRAME_GENERATION_COMPOSE_CSO_PTR,
+                FRAME_GENERATION_COMPOSE_CSO_LEN,
+                nullptr,
+                &compose
+            ),
+            reason
+        );
+        D3D11_BUFFER_DESC buffer { };
+        buffer.ByteWidth = sizeof(ComposeConstants);
+        buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        Check(device->CreateBuffer(&buffer, nullptr, &composeConstants), reason);
+        D3D11_TEXTURE2D_DESC desc { };
+        desc.Width = (rgb.Width + 7) / 8;
+        desc.Height = (rgb.Height + 7) / 8;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        ComPtr<ID3D11Texture2D> texture;
+        Check(device->CreateTexture2D(&desc, nullptr, &texture), reason);
+        Check(device->CreateShaderResourceView(texture.Get(), nullptr, &motionInput), reason);
+        Check(device->CreateUnorderedAccessView(texture.Get(), nullptr, &motionOutput), reason);
+        guide = std::make_unique<Image>(device.Get(), rgb, true);
+    }
+
+    // Encoder inputs for the images of a game frame and for those that wait up to 150 ms
+    size_t InputCount() const {
+        const double most = output ? cadence.slowest() : config.multiplier;
+        const double fps = output ? output : refresh * config.multiplier;
+        return size_t(std::min(most + 0.15 * fps, 32.));
+    }
+
+    void Warp(const Image& current, const Views& views) {
+        using namespace DirectX;
+        const auto& old = *previous;
+        auto delta = XMMatrixTranspose(Rotation(old.pose)) * Rotation(current.pose);
+        auto diff = delta - XMMatrixIdentity();
+        float norm = 0;
+        for (int i = 0; i < 3; ++i)
+            norm += XMVectorGetX(XMVector3LengthSq(diff.r[i]));
+        const auto& p = current.params;
+        turned = old.input.Get();
+        if (norm < 6.1e-8f
+            && !memcmp(old.params.centerShifts, p.centerShifts, sizeof(p.centerShifts))) {
+            if (!previousPrepared)
+                Check(engine->replace_previous(old.input.Get()));
+            return;
+        }
+        WarpConstants data { };
+        for (int i = 0; i < 2; ++i) {
+            auto& eye = data.eyes[i];
+            auto transform = Rotation(views.eye[i]);
+            // XMStoreFloat3x4 transposes a row-vector matrix on store.
+            XMStoreFloat3x4(
+                &eye.rotation, XMMatrixTranspose(XMMatrixTranspose(transform) * delta * transform)
+            );
+            eye.tangents = views.proj[i];
+            // OpenVR's raw Y bounds are (down, up) in eye space. The warp
+            // interpolates from the top scanline to the bottom, positive down.
+            eye.tangents.vTopLeft.v[1] = -views.proj[i].vBottomRight.v[1];
+            eye.tangents.vBottomRight.v[1] = -views.proj[i].vTopLeft.v[1];
+            memcpy(eye.oldShift, old.params.centerShifts[i], sizeof(eye.oldShift));
+            memcpy(eye.newShift, p.centerShifts[i], sizeof(eye.newShift));
+            data.ratio[i] = p.viewRatio[i];
+            data.center[i] = p.centerSize[i];
+            data.edge[i] = p.edgeRatio[i];
+        }
+        data.eyeSize[0] = rgb.Width * 0.5f;
+        data.eyeSize[1] = float(rgb.Height);
+        data.detectUI = config.uiDetection;
+        data.linearInput = linear;
+        data.foveated = foveated;
+        context->UpdateSubresource(constants.Get(), 0, nullptr, &data, 0, 0);
+        context->CSSetConstantBuffers(0, 1, constants.GetAddressOf());
+        context->CSSetSamplers(0, 1, sampler.GetAddressOf());
+        context->CSSetShader(warp.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* inputs[] = { old.input.Get(), current.input.Get() };
+        context->CSSetShaderResources(0, 2, inputs);
+        context->CSSetUnorderedAccessViews(0, 1, warped->uav.GetAddressOf(), nullptr);
+        context->Dispatch((rgb.Width + 7) / 8, (rgb.Height + 7) / 8, 1);
+        ID3D11ShaderResourceView* empty[2] { };
+        ID3D11UnorderedAccessView* none = nullptr;
+        context->CSSetShaderResources(0, 2, empty);
+        context->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
+        turned = warped->input.Get();
+        Check(engine->replace_previous(turned));
+    }
+
+    void Interpolate(const Image& current, float phase, const Image& target) {
+        Check(engine->generate(phase, (compose ? guide.get() : &target)->uav.Get()));
+        if (!compose)
+            return;
+        const ComposeConstants data {
+            { float(rgb.Width), float(rgb.Height) }, phase, 1 / scale, linear
+        };
+        context->UpdateSubresource(composeConstants.Get(), 0, nullptr, &data, 0, 0);
+        context->CSSetConstantBuffers(0, 1, composeConstants.GetAddressOf());
+        context->CSSetSamplers(0, 1, sampler.GetAddressOf());
+        const auto flow = engine->motion();
+        ID3D11ShaderResourceView* inputs[8]
+            = { turned, current.input.Get(), flow[0], flow[1], flow[2], flow[3] };
+        ID3D11ShaderResourceView* empty[8] { };
+        auto run = [&](ID3D11ComputeShader* shader, ID3D11UnorderedAccessView* uav, UINT size) {
+            context->CSSetShader(shader, nullptr, 0);
+            context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+            context->CSSetShaderResources(0, 8, inputs);
+            context->Dispatch((rgb.Width + size - 1) / size, (rgb.Height + size - 1) / size, 1);
+            uav = nullptr;
+            context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+            context->CSSetShaderResources(0, 8, empty);
+        };
+        run(motion.Get(), motionOutput.Get(), 64);
+        inputs[6] = motionInput.Get();
+        inputs[7] = guide->input.Get();
+        run(compose.Get(), target.uav.Get(), 8);
+    }
+
+    void Fail(const char* reason) {
+        if (!failed.exchange(true))
+            Warn("Frame generation is off: %s", reason);
+    }
+};
+
+struct Job {
+    uint64_t presentation, timestamp;
+    std::shared_ptr<Generator> generator;
+    std::shared_ptr<ID3D11Texture2D> input; // ready for the encoder
+    FfiFoveatedEncodingParams params;
+    uint64_t frame, image; // when the fences reach these
+    double arrival, due;
+    bool generated, first;
+};
+
+bool WaitFence(ID3D11Fence* fence, uint64_t value, HANDLE stop, DWORD timeout = INFINITE) {
+    if (fence->GetCompletedValue() < value) {
+        lsfg::Event event;
+        HANDLE handles[] = { stop, event.value };
+        if (!event.value || FAILED(fence->SetEventOnCompletion(value, event.value))
+            || WaitForMultipleObjects(2, handles, FALSE, timeout) != WAIT_OBJECT_0 + 1)
+            return false;
+    }
+    return fence->GetCompletedValue() != UINT64_MAX; // the value of a lost device
+}
+} // namespace
+
+struct FrameGeneration::Impl {
+    std::shared_ptr<CD3DRender> render;
+    std::shared_ptr<FrameRender> frames;
+    std::shared_ptr<VideoEncoder> encoder;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Job> jobs;
+    bool busy = false;
+    std::atomic<bool> stopping = false;
+    lsfg::Event stop { true };
+    Views views { };
+    bool reset = false, stalled = false, draining = false, repeated = false;
+    lsfg::Refreshes refreshes;
+    TimingLog::Sent sent;
+    TimingLog timing;
+
+    // Only the compositor changes the active generator. Queued jobs retain their resources.
+    std::future<std::shared_ptr<Generator>> worker;
+    Config building { };
+    std::optional<Config> failed;
+    std::shared_ptr<Generator> active;
+    Image* current = nullptr;
+    std::vector<std::shared_ptr<ID3D11Texture2D>> inputs; // One is free while no job uses it.
+    bool keyDown = false;
+    uint64_t lastOutput = 0;
+    double lastReport = 0;
+    unsigned baseCount = 0, outputCount = 0, skipped = 0;
+
+    void Deactivate() {
+        if (active) {
+            Info("Frame generation stopped.");
+            draining = true;
+            active.reset();
+            timing.Close();
+        }
+    }
+
+    void Configure(Config config) {
+        auto settings = Settings_Instance();
+        bool pressed = HotkeyDown(config);
+        if (pressed && !keyDown)
+            ToggleFrameGeneration();
+        keyDown = pressed;
+        // Fixed + Off always uses the full multiplier. Changing an inactive output limit
+        // must not rebuild the generator and interrupt a running stream.
+        if (!config.adaptive && config.baseFpsLimit == 0)
+            config.syncInterval = 0;
+        if ((!config.adaptive && config.multiplier <= 1) || (settings->m_enableHdr && !config.hdr))
+            config.enabled = false;
+        if (active && active->failed) {
+            failed = active->config;
+            Deactivate();
+        }
+        if (failed && !SameOptions(*failed, config))
+            failed.reset();
+        if (!config.enabled)
+            Deactivate();
+        try {
+            if (worker.valid() && worker.wait_for(0ms) == std::future_status::ready) {
+                if (config.enabled && SameOptions(config, building)) {
+                    // Finish the last plain job before sharing its staging texture. New inputs
+                    // need an idle encoder too.
+                    Deactivate();
+                    {
+                        std::lock_guard lock(mutex);
+                        if (stopping || busy || !jobs.empty())
+                            return;
+                    }
+                    auto next = worker.get();
+                    AddInputs(next->InputCount());
+                    active = std::move(next);
+                    {
+                        ContextLock lock(active->shared.Get());
+                        active->engine->activate();
+                    }
+                    const char* names[] = { "LSFG 4", "LSFG 3.1", "LSFG 3.1 Performance" };
+                    char title[160];
+                    snprintf(
+                        title,
+                        sizeof(title),
+                        "%s, %.3g%s, %ux%u, flow %.0f%%",
+                        names[config.algorithm],
+                        config.adaptive ? active->output : config.multiplier,
+                        config.adaptive ? " FPS" : "x",
+                        active->rgb.Width,
+                        active->rgb.Height,
+                        active->scale * 100
+                    );
+                    Info("Frame generation started: %s", title);
+                    timing.Open(title);
+                    lastReport = lsfg::now();
+                    std::lock_guard statsLock(mutex);
+                    baseCount = outputCount = skipped = 0;
+                } else
+                    worker = { };
+            }
+            if (!config.enabled || failed || worker.valid()
+                || (active && SameOptions(config, active->config)))
+                return;
+            building = config;
+            worker = std::async(
+                std::launch::async,
+                [this,
+                 config,
+                 hz = settings->m_refreshRate,
+                 hdr = settings->m_enableHdr,
+                 ffr = settings->m_enableFoveatedEncoding] {
+                    return std::make_shared<Generator>(
+                        config, *render, *frames->GetRgbTexture(), hz, hdr, ffr
+                    );
+                }
+            );
+        } catch (lsfg::Status error) {
+            Warn("Frame generation is off: %s (0x%08lx)", error.reason, error.hr);
+            failed = config;
+            Deactivate();
+        } catch (const std::exception& error) {
+            Warn("Frame generation is off: %s", error.what());
+            failed = config;
+            Deactivate();
+        }
+    }
+
+    // The encoder has to be idle.
+    void AddInputs(size_t count) {
+        while (inputs.size() < count) {
+            auto texture = encoder->CreateInput();
+            if (!texture) {
+                D3D11_TEXTURE2D_DESC desc;
+                frames->GetTexture()->GetDesc(&desc);
+                Check(
+                    render->GetDevice()->CreateTexture2D(&desc, nullptr, &texture),
+                    "Cannot create encoder input texture"
+                );
+            }
+            inputs.emplace_back(texture.Detach(), [](ID3D11Texture2D* input) { input->Release(); });
+        }
+    }
+
+    void Enqueue(std::span<const Job> batch) {
+        std::lock_guard lock(mutex);
+        for (auto& job : batch) {
+            jobs.push_back(job);
+            lastOutput = job.timestamp;
+        }
+        changed.notify_all();
+    }
+
+    // Called under mutex. Only discard unencoded work, never the frame the encoder owns.
+    // Keep real images through normal jitter. After a stall, keep the inputs for fresh images
+    // instead of transmitting a burst of old poses when the encoder wakes up.
+    void DiscardLate(double now) {
+        while (!jobs.empty()) {
+            const auto& job = jobs.front();
+            if (!job.generator || !job.due)
+                break;
+            const auto latency = std::max(1u, job.generator->config.maxFrameLatency);
+            if (jobs.size() <= latency || jobs[latency].generator != job.generator
+                || jobs[latency].due > now)
+                break;
+            if (!job.generated && now - job.due < 3000 / job.generator->refresh)
+                break;
+            if (job.first && jobs[1].frame == job.frame)
+                jobs[1].first = true;
+            jobs.pop_front();
+            ++skipped;
+            ++sent.skipped;
+        }
+    }
+
+    void Generate(uint64_t presentation, uint64_t timestamp) {
+        auto& g = *active;
+        auto& slot = *current;
+        slot.timestamp = timestamp;
+        const unsigned missed = std::exchange(g.missed, 0);
+        const double gpuTime = g.stopwatch.cost.exchange(0);
+        double cost = 3;
+        bool restart;
+        TimingLog::Sent before;
+        {
+            std::lock_guard lock(mutex);
+            slot.refresh = refreshes.find(timestamp);
+            before = std::exchange(sent, { });
+            restart = std::exchange(reset, false) || !timestamp
+                || (g.previous
+                    && (slot.arrival - g.previous->arrival > 100
+                        || timestamp <= g.previous->timestamp));
+            if (restart)
+                g.processing = { };
+            else if (gpuTime)
+                g.processing.add(gpuTime);
+            if (g.processing)
+                cost = g.processing.most();
+            ++baseCount;
+            double elapsed = slot.arrival - lastReport;
+            if (elapsed >= 10000) {
+                Debug(
+                    "Frame generation: %.1f base FPS, %.1f output FPS, %.2f ms processing, %u "
+                    "skipped",
+                    baseCount * 1000 / elapsed,
+                    outputCount * 1000 / elapsed,
+                    cost,
+                    skipped
+                );
+                baseCount = outputCount = skipped = 0;
+                lastReport = slot.arrival;
+            }
+        }
+        const double unit = g.cadence.slot() ? g.cadence.slot() : 1000 / g.refresh;
+        if (!slot.refresh)
+            slot.refresh = slot.arrival - unit;
+        double interval = 0;
+        const double busy
+            = g.load.Get(slot.arrival, g.processing.least() / (unit * g.cadence.steps()));
+        if (!restart) {
+            g.cadence.frame(slot.arrival, missed || gpuTime > MOST_GPU_TIME, busy);
+            if (g.previous) {
+                // SteamVR can start two frames with one refresh. The motion still goes on.
+                const auto& last = *g.previous;
+                if (slot.refresh <= last.refresh)
+                    slot.refresh = last.refresh
+                        + unit * std::max(1., std::round((slot.arrival - last.arrival) / unit));
+                interval = slot.refresh - last.refresh;
+            }
+        }
+        std::vector<Job> batch;
+        uint64_t after = lastOutput;
+        unsigned missing = 0;
+        {
+            ContextLock lock(g.shared.Get());
+            if (restart && g.previous) {
+                g.engine->reset();
+                g.pacer = { };
+                g.previous = nullptr;
+            }
+            const auto plan = g.pacer.plan(
+                slot.refresh,
+                slot.arrival + std::min(cost, MOST_GPU_TIME),
+                g.cadence.slot(),
+                g.config.multiplier
+            );
+            // LSFG 4 estimates both flows in push_frame. Defer this until a gap has a
+            // usable tracking sample. LSFG 3's UI detection needs three successive inputs.
+            bool prepared = false;
+            auto prepare = [&] {
+                if (g.previous)
+                    g.Warp(slot, views);
+                Check(g.engine->push_frame(slot.input.Get()));
+                prepared = true;
+            };
+            if (g.config.algorithm != unsigned(lsfg::Algorithm::Lsfg4) && g.config.uiDetection)
+                prepare();
+            for (auto& output : plan) {
+                const Image* image = &slot;
+                auto ts = timestamp;
+                auto input = std::ranges::find_if(inputs, [](auto& input) {
+                    return input.use_count() == 1;
+                });
+                if (input == inputs.end()) {
+                    ++missing;
+                    continue;
+                }
+                if (output.interpolated()) {
+                    ts = RegisterGeneratedFrame(
+                        g.previous->timestamp, timestamp, after, float(output.phase)
+                    );
+                    if (!ts || ts <= after || ts >= timestamp) {
+                        ++missing;
+                        continue;
+                    }
+                    if (!prepared)
+                        prepare();
+                    image = g.generated.get();
+                    g.Interpolate(slot, float(output.phase), *image);
+                }
+                if (ts <= after)
+                    continue;
+                // Converting it once it is due would have to wait for the next game frame's work.
+                auto* yuv = frames->ConvertToYuv(image->output.Get());
+                g.context->CopyResource(input->get(), yuv ? yuv : image->texture.Get());
+                Check(
+                    g.context->Signal(g.imageFence.Get(), ++g.imageCount),
+                    "Cannot signal frame fence"
+                );
+                if (batch.empty())
+                    g.stopwatch.Start(g.imageFence.Get(), g.imageCount, slot.arrival);
+                batch.push_back(
+                    { .presentation = presentation,
+                      .timestamp = ts,
+                      .generator = active,
+                      .input = *input,
+                      .params = slot.params,
+                      .frame = g.frameCount + 1,
+                      .image = g.imageCount,
+                      .arrival = slot.arrival,
+                      .due = output.display,
+                      .generated = output.interpolated(),
+                      .first = batch.empty() }
+                );
+                after = ts;
+            }
+            g.previousPrepared = prepared;
+            // The context retains bound objects even after the last generator has been released.
+            g.context->CSSetShader(nullptr, nullptr, 0);
+            ID3D11SamplerState* empty[2] { };
+            g.context->CSSetSamplers(0, 2, empty);
+            ID3D11Buffer* buffer = nullptr;
+            g.context->CSSetConstantBuffers(0, 1, &buffer);
+            Check(
+                g.context->Signal(g.frameFence.Get(), ++g.frameCount), "Cannot signal frame fence"
+            );
+            g.context->Flush();
+        }
+        if (missing) {
+            std::lock_guard lock(mutex);
+            skipped += missing;
+            sent.skipped += missing;
+        }
+        g.previous = current;
+        Enqueue(batch);
+        const double cpu = lsfg::now() - slot.arrival;
+        timing.Row(
+            slot.arrival,
+            slot.arrival - slot.refresh,
+            interval,
+            missed,
+            g.cadence.steps(),
+            batch.size(),
+            g.pacer.delay(),
+            gpuTime,
+            busy,
+            cpu,
+            before
+        );
+    }
+
+    void WaitUntilDue(const Job& job) {
+        const double remaining = job.due - lsfg::now();
+        if (remaining <= 0)
+            return;
+        auto& g = *job.generator;
+        HANDLE handles[] = { stop.value, g.timer.value };
+        if ((!g.timer.arm(remaining)
+             || WaitForMultipleObjects(2, handles, FALSE, 1000) != WAIT_OBJECT_0 + 1)
+            && !stopping)
+            g.Fail("Frame timer wait failed");
+    }
+
+    void Encode(const Job& job, IDRScheduler& scheduler) {
+        auto texture = frames->GetTexture();
+        double begin = 0;
+        if (job.generator) {
+            auto& g = *job.generator;
+            if (!WaitFence(g.imageFence.Get(), job.image, stop.value)) {
+                if (!stopping)
+                    g.Fail("GPU fence wait failed");
+                return;
+            }
+            WaitUntilDue(job);
+            if (stopping)
+                return;
+            texture = job.input.get();
+            frames->SetFoveationParams(job.params);
+            encoder->SetSharedContext(g.shared.Get());
+            begin = lsfg::now();
+            ReportPresent(job.timestamp, 0, uint64_t((begin - job.arrival) * 1e6));
+            ReportComposed(job.timestamp, 0);
+        }
+        if (texture)
+            encoder->Transmit(
+                texture.Get(), job.presentation, job.timestamp, scheduler.CheckIDRInsertion()
+            );
+        encoder->SetSharedContext(nullptr);
+        if (begin) {
+            const double end = lsfg::now();
+            std::lock_guard lock(mutex);
+            sent.late = std::max(sent.late, job.due ? begin - job.due : 0);
+            sent.encode = std::max(sent.encode, end - begin);
+        }
+    }
+};
+
+FrameGeneration::FrameGeneration(
+    std::shared_ptr<CD3DRender> render,
+    std::shared_ptr<FrameRender> frames,
+    std::shared_ptr<VideoEncoder> encoder
+)
+    : m(std::make_unique<Impl>()) {
+    m->render = std::move(render);
+    m->frames = std::move(frames);
+    m->encoder = std::move(encoder);
+    for (auto& proj : m->views.proj)
+        proj = { -1, -1, 1, 1 };
+}
+
+FrameGeneration::~FrameGeneration() = default;
+
+void FrameGeneration::Shutdown() {
+    if (m->worker.valid()) {
+        m->worker.wait();
+        m->worker = { };
+    }
+    m->Deactivate();
+    m->timing = { };
+    m->jobs.clear();
+    m->inputs.clear();
+    m->current = nullptr;
+    m->encoder.reset();
+    m->frames.reset();
+    m->render.reset();
+}
+
+void FrameGeneration::SetViewParams(
+    vr::HmdRect2_t left, Matrix leftEye, vr::HmdRect2_t right, Matrix rightEye
+) {
+    Views next { { left, right }, { leftEye, rightEye } };
+    std::lock_guard lock(m->mutex);
+    if (m->frames && memcmp(&next, &m->views, sizeof(next))) {
+        m->views = next;
+        m->frames->SetViewParams(left, right);
+        m->reset = true;
+    }
+}
+
+void FrameGeneration::Reset() {
+    std::lock_guard lock(m->mutex);
+    m->reset = true;
+    m->lastOutput = 0;
+    m->refreshes = { };
+}
+
+void FrameGeneration::Refreshed(double time, uint64_t pose) {
+    std::lock_guard lock(m->mutex);
+    m->refreshes.add(time, pose);
+}
+
+FrameGeneration::Mode FrameGeneration::Begin(double arrival, uint64_t timestamp) {
+    if (m->stopping)
+        return Mode::Skip;
+    m->current = nullptr;
+    m->Configure(GetFrameGenerationConfig());
+    if (m->stopping)
+        return Mode::Skip;
+    std::lock_guard lock(m->mutex);
+    if (!m->active) {
+        // Don't block Present on an in-flight texture when switching between plain and
+        // generated frames. The encoder keeps its own reference until the job finishes.
+        if ((m->draining || m->worker.valid()) && (m->busy || !m->jobs.empty()))
+            return Mode::Skip;
+        m->draining = false;
+        return Mode::Plain;
+    }
+    m->stalled = m->repeated = false;
+    auto& g = *m->active;
+    if (timestamp && g.previous && g.previous->timestamp == timestamp
+        && (!m->reset || m->lastOutput)) {
+        m->repeated = true;
+        ++g.missed;
+        if (arrival - g.previous->arrival <= 100)
+            return Mode::Skip;
+        m->stalled = true;
+        if (m->busy || !m->jobs.empty())
+            return Mode::Skip;
+        return Mode::Plain;
+    }
+    // The clock of a restarted headset begins anew. Tracking remembers far less than a second.
+    if (timestamp && timestamp + 1'000'000'000 < m->lastOutput) {
+        m->lastOutput = 0;
+        m->reset = true;
+    }
+    if (!timestamp || timestamp <= m->lastOutput) {
+        // An older tracking entry cannot be sent again. Restart on the next usable pose.
+        m->reset = true;
+        return Mode::Skip;
+    }
+    m->DiscardLate(arrival);
+    // A busy GPU must not collect ever more work. Waiting here would keep SteamVR from reusing
+    // its swap textures.
+    if (g.frameCount > g.frameFence->GetCompletedValue() + 2) {
+        ++m->skipped;
+        return Mode::Skip;
+    }
+    m->current = g.ring[g.ring[0].get() == g.previous].get();
+    m->current->arrival = arrival;
+    return Mode::Generate;
+}
+
+ID3D11Multithread* FrameGeneration::SharedContext() const {
+    return m->current ? m->active->shared.Get() : nullptr;
+}
+
+void FrameGeneration::Capture(const Matrix& pose, const FfiFoveatedEncodingParams& params) {
+    m->current->pose = pose;
+    m->current->params = params;
+    m->render->GetContext()->CopyResource(m->current->texture.Get(), m->frames->GetRgbTexture());
+}
+
+void FrameGeneration::Submit(uint64_t presentationTime, uint64_t timestamp) {
+    if (m->stopping)
+        return;
+    if (!m->current) {
+        const Job job { presentationTime, timestamp };
+        m->Enqueue({ &job, 1 });
+        return;
+    }
+    try {
+        m->Generate(presentationTime, timestamp);
+    } catch (lsfg::Status error) {
+        m->active->Fail(error.reason);
+    } catch (const std::exception& error) {
+        m->active->Fail(error.what());
+    }
+    m->current = nullptr;
+}
+
+void FrameGeneration::WaitForEncode() {
+    std::unique_lock lock(m->mutex);
+    m->changed.wait(lock, [&] { return m->stopping || (m->jobs.empty() && !m->busy); });
+}
+
+double FrameGeneration::Throttle() {
+    if (m->stopping || !m->active || m->active->failed || m->stalled)
+        return 0;
+    auto& g = *m->active;
+    auto& config = g.config;
+    if (g.previous) {
+        // Submitting optical flow has already spent part of this refresh. Only use the
+        // remaining time for backpressure. Duplicate submissions get no extra wait.
+        const double deadline = g.previous->arrival + 1000 / g.refresh;
+        std::unique_lock lock(m->mutex);
+        const auto remaining = std::chrono::duration<double, std::milli>(deadline - lsfg::now());
+        m->changed.wait_for(lock, remaining, [&] {
+            const double time = lsfg::now();
+            const auto late = std::ranges::count_if(m->jobs, [&](const Job& job) {
+                return job.first && job.due <= time;
+            });
+            return m->stopping || late <= ptrdiff_t(config.queueTarget);
+        });
+    }
+    if (m->stopping)
+        return 0;
+    if (config.gpuQueuedFrames >= 0 && g.frameCount > uint64_t(config.gpuQueuedFrames)) {
+        WaitFence(g.frameFence.Get(), g.frameCount - config.gpuQueuedFrames, m->stop.value, 100);
+    }
+    return g.cadence.slot() ? g.cadence.next(lsfg::now(), m->repeated) : 0;
+}
+
+void FrameGeneration::Run(IDRScheduler& scheduler) {
+    std::unique_lock lock(m->mutex);
+    while (!m->stopping) {
+        m->changed.wait(lock, [&] { return m->stopping || !m->jobs.empty(); });
+        if (m->stopping)
+            break;
+        m->DiscardLate(lsfg::now());
+        Job job = std::move(m->jobs.front());
+        m->jobs.pop_front();
+        m->busy = true;
+        m->changed.notify_all();
+        lock.unlock();
+        m->Encode(job, scheduler);
+        lock.lock();
+        if (job.generator)
+            ++m->outputCount;
+        m->busy = false;
+        m->changed.notify_all();
+    }
+}
+
+void FrameGeneration::Stop() {
+    {
+        std::lock_guard lock(m->mutex);
+        m->stopping = true;
+    }
+    m->stop.set();
+    m->changed.notify_all();
+}

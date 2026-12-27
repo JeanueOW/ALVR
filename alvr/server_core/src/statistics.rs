@@ -115,7 +115,12 @@ impl StatisticsManager {
         }
     }
 
-    pub fn report_frame_present(&mut self, target_timestamp: Duration, offset: Duration) {
+    pub fn report_frame_present(
+        &mut self,
+        target_timestamp: Duration,
+        offset: Duration,
+        hold: Duration,
+    ) {
         if let Some(frame) = self
             .history_buffer
             .iter_mut()
@@ -127,7 +132,7 @@ impl StatisticsManager {
                 now.saturating_duration_since(self.last_frame_present_instant);
             self.last_frame_present_instant = now;
 
-            frame.frame_present = now;
+            frame.frame_present = now - hold;
         }
     }
 
@@ -389,5 +394,23 @@ mod tests {
         let now = start + interval / 2;
         assert_eq!(stats.frame_pacing(now, false), FramePacing::Disabled);
         assert_eq!(stats.frame_pacing(now, true), FramePacing::WaitUntil(now));
+    }
+
+    #[test]
+    fn generation_hold_only_changes_compositor_time() {
+        let mut stats = StatisticsManager::new(1, Duration::from_millis(8), 0.0);
+        let ts = Duration::from_secs(1);
+        let hold = Duration::from_millis(12);
+        stats.report_tracking_received(ts);
+        let before = stats.last_frame_present_instant;
+        stats.report_frame_present(ts, Duration::ZERO, hold);
+        assert_eq!(
+            stats.history_buffer[0].frame_present,
+            stats.last_frame_present_instant - hold
+        );
+        assert_eq!(
+            stats.last_frame_present_interval,
+            stats.last_frame_present_instant - before
+        );
     }
 }

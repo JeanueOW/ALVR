@@ -71,7 +71,11 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .cpp(true)
-        .std("c++17")
+        .std(if platform_name == "windows" {
+            "c++20"
+        } else {
+            "c++17"
+        })
         .files(source_files_paths)
         .include(alvr_filesystem::workspace_dir().join("openvr/headers"))
         .include("cpp");
@@ -130,6 +134,8 @@ fn main() {
         build.define("ONEVPL_EXPERIMENTAL", None);
         build.include(vpl_include_path);
         println!("cargo:rustc-link-lib=vpl");
+        println!("cargo:rustc-link-lib=d3dcompiler");
+        println!("cargo:rustc-link-lib=dxguid");
     }
 
     build.compile("bindings");

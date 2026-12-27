@@ -101,6 +101,26 @@ struct FfiFoveationCenters {
     float centerShifts[2][2];
 };
 
+struct FfiFrameGenerationConfig {
+    bool enabled;
+    unsigned int algorithm; // 0 LSFG 4, 1 LSFG 3.1, 2 LSFG 3.1 Performance
+    bool adaptive;
+    float multiplier; // fixed mode
+    float targetFps; // adaptive mode, 0 = headset refresh rate
+    float flowScale; // 0.25..1, 0 = automatic
+    bool uiDetection;
+    float uiThreshold;
+    unsigned int syncInterval; // output limit = refresh rate / n, 0 = unlimited
+    unsigned int maxFrameLatency;
+    float baseFpsLimit; // 0 = off, negative = automatic
+    unsigned int queueTarget;
+    int gpuQueuedFrames; // negative = off
+    bool hdr;
+    unsigned int toggleKey; // virtual-key code, 0 = none
+    unsigned int toggleModifiers; // 1 Ctrl, 2 Alt, 4 Shift, 8 Win
+    char dllPath[1024]; // UTF-8, empty = look it up through Steam
+};
+
 struct Settings {
     int m_refreshRate;
     unsigned int m_renderWidth;
@@ -175,6 +195,12 @@ struct Settings {
     bool m_useSeparateHandTrackers = false;
 };
 
+extern "C" const unsigned char* FRAME_GENERATION_WARP_CSO_PTR;
+extern "C" unsigned int FRAME_GENERATION_WARP_CSO_LEN;
+extern "C" const unsigned char* FRAME_GENERATION_MOTION_CSO_PTR;
+extern "C" unsigned int FRAME_GENERATION_MOTION_CSO_LEN;
+extern "C" const unsigned char* FRAME_GENERATION_COMPOSE_CSO_PTR;
+extern "C" unsigned int FRAME_GENERATION_COMPOSE_CSO_LEN;
 extern "C" const unsigned char* FRAME_RENDER_VS_CSO_PTR;
 extern "C" unsigned int FRAME_RENDER_VS_CSO_LEN;
 extern "C" const unsigned char* FRAME_RENDER_PS_CSO_PTR;
@@ -220,7 +246,18 @@ extern "C" void
 HapticsSend(unsigned long long path, float duration_s, float frequency, float amplitude);
 extern "C" void ShutdownRuntime();
 extern "C" unsigned long long PathStringToHash(const char* path);
-extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);
+extern "C" FfiFrameGenerationConfig GetFrameGenerationConfig();
+extern "C" void ToggleFrameGeneration();
+extern "C" unsigned long long RegisterGeneratedFrame(
+    unsigned long long previousTimestampNs,
+    unsigned long long currentTimestampNs,
+    unsigned long long afterTimestampNs,
+    float phase
+);
+extern "C" void ReportPresent(
+    unsigned long long timestamp_ns, unsigned long long offset_ns, unsigned long long hold_ns
+);
+extern "C" void WaitForFramePacing();
 extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
@@ -230,7 +267,6 @@ extern "C" void ReportEncoderFoveationCenters(
 extern "C" unsigned long long GetSerialNumber(unsigned long long deviceID, char* outString);
 extern "C" void SetOpenvrProps(void* instancePtr, unsigned long long deviceID);
 extern "C" void RegisterButtons(void* instancePtr, unsigned long long deviceID);
-extern "C" void WaitForFramePacing();
 
 extern "C" void CppInit(bool earlyHmdInitialization, Settings settings);
 extern "C" void* CppOpenvrEntryPoint(const char* pInterfaceName, int* pReturnCode);

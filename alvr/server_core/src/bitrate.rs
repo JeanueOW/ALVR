@@ -1,8 +1,6 @@
 use alvr_common::SlidingWindowAverage;
 use alvr_events::BitrateDirectives;
-use alvr_session::{
-    BitrateAdaptiveFramerateConfig, BitrateConfig, BitrateMode, settings_schema::Switch,
-};
+use alvr_session::{BitrateConfig, BitrateMode, settings_schema::Switch};
 use std::{
     collections::VecDeque,
     num::NonZeroUsize,
@@ -16,9 +14,60 @@ pub struct DynamicEncoderParams {
     pub framerate: f32,
 }
 
+// Generated and real frames can arrive in bursts. A single interval is a poor basis for
+// the encoder's per-frame bit budget, particularly when the output exceeds the panel rate.
+struct GeneratedStreamRate {
+    fps: f32,
+    previous: f32,
+    frames: u32,
+    start: Instant,
+}
+
+impl GeneratedStreamRate {
+    fn new(fps: f32, now: Instant) -> Self {
+        Self {
+            fps,
+            previous: fps,
+            frames: 0,
+            start: now,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, threshold: f32) -> bool {
+        self.frames += 1;
+        let elapsed = now - self.start;
+        if elapsed < UPDATE_INTERVAL / 2 {
+            return false;
+        }
+
+        let measured = (self.frames as f32 / elapsed.as_secs_f32())
+            .round()
+            .max(1.0);
+        self.frames = 0;
+        self.start = now;
+        let previous = std::mem::replace(&mut self.previous, measured);
+        // Respect large rate changes immediately. For smaller ones, require two windows
+        // in the same direction and ignore small fluctuations to avoid encoder resets.
+        let next = if measured > self.fps * threshold || measured * threshold < self.fps {
+            measured
+        } else {
+            let confirmed = self
+                .fps
+                .clamp(previous.min(measured), previous.max(measured));
+            if (confirmed - self.fps).abs() < self.fps * 0.03 {
+                return false;
+            }
+            confirmed
+        };
+        self.fps = next;
+        true
+    }
+}
+
 pub struct BitrateManager {
     nominal_frame_interval: Duration,
     frame_interval_average: SlidingWindowAverage<Duration>,
+    generated_rate: Option<GeneratedStreamRate>,
     // note: why packet_sizes_bits_history is a queue and not a sliding average? Because some
     // network samples will be dropped but not any packet size sample
     packet_bytes_history: VecDeque<(Duration, usize)>,
@@ -41,6 +90,7 @@ impl BitrateManager {
                 Duration::from_millis(16),
                 max_history_size,
             ),
+            generated_rate: None,
             packet_bytes_history: VecDeque::new(),
             packet_bytes_average: SlidingWindowAverage::new(50000.0, max_history_size),
             network_latency_average: SlidingWindowAverage::new(
@@ -62,13 +112,42 @@ impl BitrateManager {
 
     // Note: This is used to calculate the framerate/frame interval. The frame present is the most
     // accurate event for this use.
-    pub fn report_frame_present(&mut self, config: &Switch<BitrateAdaptiveFramerateConfig>) {
-        let now = Instant::now();
-
+    pub fn report_frame_present(
+        &mut self,
+        config: &BitrateConfig,
+        generated_stream: bool,
+        now: Instant,
+    ) {
         let interval = now - self.last_frame_instant;
         self.last_frame_instant = now;
 
-        if let Some(config) = config.as_option() {
+        if generated_stream
+            && matches!(config.mode, BitrateMode::ConstantMbps(_))
+            && let Some(adapt) = config.adapt_to_framerate.as_option()
+        {
+            // Constant bitrate otherwise keeps the last reset's rate indefinitely.
+            if let Some(rate) = &mut self.generated_rate {
+                if interval > Duration::from_millis(100) {
+                    *rate = GeneratedStreamRate::new(rate.fps, now);
+                } else if rate.observe(now, adapt.framerate_reset_threshold_multiplier) {
+                    self.update_needed = true;
+                }
+            } else {
+                let fps = (1.0 / self.nominal_frame_interval.as_secs_f32()).round();
+                self.generated_rate = Some(GeneratedStreamRate::new(fps, now));
+                self.update_needed = true;
+            }
+            return;
+        }
+
+        if self.generated_rate.take().is_some() {
+            self.frame_interval_average =
+                SlidingWindowAverage::new(self.nominal_frame_interval, config.history_size);
+            self.update_needed = true;
+            return;
+        }
+
+        if let Some(config) = config.adapt_to_framerate.as_option() {
             let interval_ratio =
                 interval.as_secs_f32() / self.frame_interval_average.get_average().as_secs_f32();
 
@@ -166,10 +245,16 @@ impl BitrateManager {
         self.last_update_instant = now;
         self.update_needed = false;
 
-        let frame_interval = if config.adapt_to_framerate.enabled() {
-            self.frame_interval_average.get_average()
+        let framerate = if !config.adapt_to_framerate.enabled() {
+            1.0 / self.nominal_frame_interval.as_secs_f32()
+        } else if let Some(rate) = &self.generated_rate {
+            rate.fps
         } else {
-            self.nominal_frame_interval
+            1.0 / self
+                .frame_interval_average
+                .get_average()
+                .as_secs_f32()
+                .min(1.0)
         };
 
         let mut bitrate_directives = BitrateDirectives::default();
@@ -246,9 +331,73 @@ impl BitrateManager {
         Some((
             DynamicEncoderParams {
                 bitrate_bps,
-                framerate: 1.0 / f32::min(frame_interval.as_secs_f32(), 1.0),
+                framerate,
             },
             bitrate_directives,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_session::BitrateAdaptiveFramerateConfig;
+
+    fn constant_config() -> BitrateConfig {
+        BitrateConfig {
+            mode: BitrateMode::ConstantMbps(500),
+            adapt_to_framerate: Switch::Enabled(BitrateAdaptiveFramerateConfig {
+                framerate_reset_threshold_multiplier: 2.0,
+            }),
+            history_size: 256,
+            image_corruption_fix: false,
+        }
+    }
+
+    #[test]
+    fn generated_stream_budgets_for_all_outputs_above_refresh() {
+        let mut manager = BitrateManager::new(256, 120.0);
+        let config = constant_config();
+        let start = Instant::now();
+        manager.report_frame_present(&config, true, start);
+        let initial = manager.get_encoder_params(&config).unwrap().0;
+        assert_eq!(initial.framerate, 120.0);
+        for frame in 1..=150 {
+            let now = start + Duration::from_secs_f64(frame as f64 / 150.0);
+            manager.report_frame_present(&config, true, now);
+            if frame < 150 {
+                assert!(manager.get_encoder_params(&config).is_none());
+            }
+        }
+        let settled = manager.get_encoder_params(&config).unwrap().0;
+        assert_eq!(settled.framerate, 150.0);
+        assert_eq!(settled.bitrate_bps, 500e6);
+
+        let restart = start + Duration::from_secs(2);
+        manager.report_frame_present(&config, true, restart);
+        assert!(manager.get_encoder_params(&config).is_none());
+        manager.report_frame_present(&config, false, restart + Duration::from_millis(8));
+        let plain = manager.get_encoder_params(&config).unwrap().0;
+        assert!((plain.framerate - 120.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn generated_stream_ignores_one_slow_window_and_respects_disabled_adaptation() {
+        let mut manager = BitrateManager::new(256, 120.0);
+        let mut config = constant_config();
+        let mut now = Instant::now();
+        manager.report_frame_present(&config, true, now);
+        manager.get_encoder_params(&config).unwrap();
+        for fps in [80, 120, 120] {
+            for _ in 0..fps / 2 {
+                now += Duration::from_secs_f64(1.0 / fps as f64);
+                manager.report_frame_present(&config, true, now);
+                assert!(manager.get_encoder_params(&config).is_none());
+            }
+        }
+        config.adapt_to_framerate = Switch::Disabled;
+        manager.report_frame_present(&config, true, now + Duration::from_millis(6));
+        assert!(manager.generated_rate.is_none());
+        assert!((manager.get_encoder_params(&config).unwrap().0.framerate - 120.0).abs() < 0.01);
     }
 }

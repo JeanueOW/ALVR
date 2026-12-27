@@ -68,7 +68,7 @@ void RenderPipelineYUV::Initialize(
     }
 }
 
-void RenderPipelineYUV::Render() {
+void RenderPipelineYUV::Render(ID3D11ShaderResourceView* input) {
     auto* context = mImmediateContext.Get();
     context->OMSetBlendState(mBlendState.Get(), nullptr, 0xffffffff);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -79,7 +79,7 @@ void RenderPipelineYUV::Render() {
                     ID3D11ShaderResourceView* stats = nullptr) {
         // Release the previous target before binding it as a shader input.
         context->OMSetRenderTargets(1, &target, nullptr);
-        ID3D11ShaderResourceView* inputs[] = { mInputTextureView.Get(), stats };
+        ID3D11ShaderResourceView* inputs[] = { input ? input : mInputTextureView.Get(), stats };
         context->PSSetShaderResources(0, 2, inputs);
         context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
         context->RSSetViewports(1, &viewport);

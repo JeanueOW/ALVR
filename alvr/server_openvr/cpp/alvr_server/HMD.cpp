@@ -199,9 +199,10 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
     pose.vecPosition[1] = motion.pose.position[1];
     pose.vecPosition[2] = motion.pose.position[2];
 
-    this->submit_pose(pose);
-
+    // The compositor can submit a layer as soon as the runtime sees this pose.
     m_poseHistory->OnPoseUpdated(targetTimestampNs, motion);
+    this->submit_pose(pose);
+    m_poseHistory->OnPoseSubmitted(targetTimestampNs);
 
     if (m_viveTrackerProxy)
         m_viveTrackerProxy->update();
@@ -244,10 +245,6 @@ void Hmd::StartStreaming() {
                 e.what()
             );
         }
-        m_encoder->Start();
-
-        m_directModeComponent->SetEncoder(m_encoder);
-
 #elif __APPLE__
         m_encoder = std::make_shared<CEncoder>();
 #else
@@ -255,6 +252,11 @@ void Hmd::StartStreaming() {
         m_encoder->Start();
 #endif
         m_encoder->OnStreamStart();
+#ifdef _WIN32
+        // Initialize pacing and the first IDR before Present can capture a frame.
+        m_encoder->Start();
+        m_directModeComponent->SetEncoder(m_encoder);
+#endif
     }
 
     m_streamComponentsInitialized = true;

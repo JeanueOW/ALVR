@@ -246,7 +246,7 @@ void CEncoder::Run() {
             render.Render(frame_info.image, frame_info.semaphore_value, pose->targetTimestampNs);
 
             if (!valid_timestamps) {
-                ReportPresent(pose->targetTimestampNs, 0);
+                ReportPresent(pose->targetTimestampNs, 0, 0);
                 ReportComposed(pose->targetTimestampNs, 0);
             }
 
@@ -285,7 +285,7 @@ void CEncoder::Run() {
                     present_offset = composed_offset;
                 }
 
-                ReportPresent(pose->targetTimestampNs, present_offset);
+                ReportPresent(pose->targetTimestampNs, present_offset, 0);
                 ReportComposed(pose->targetTimestampNs, composed_offset);
             }
 

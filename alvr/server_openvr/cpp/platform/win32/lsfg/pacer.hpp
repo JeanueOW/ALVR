@@ -1,0 +1,196 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <span>
+// All times are in ms. A slot is the time between two images of the stream.
+namespace lsfg {
+struct Output {
+    double content, phase, display;
+    bool interpolated() const noexcept { return phase < 1; }
+};
+
+// Spreads the images between two game frames evenly.
+class Pacer {
+    struct Need {
+        double time, delay;
+    };
+    double previous_ = 0, delay_ = 0, shown_ = 0;
+    double next_ = 1; // steps from the previous game frame to the next image
+    unsigned catching_ = 0; // images left of a run that gets ahead by one slot
+    bool started_ = false;
+    std::array<Need, 256> needs_ { };
+    size_t count_ = 0;
+    std::array<Output, 101> outputs_ { };
+
+    // The delay that the slowest frame of the last two seconds needed. Keeping it avoids a
+    // repeated image on the headset with every slow frame and a dropped one after it.
+    double needed(double time, double delay) noexcept {
+        needs_[count_++ % needs_.size()] = { time, delay };
+        for (size_t i = std::min(count_, needs_.size()); i--;)
+            if (time - needs_[i].time < 2000)
+                delay = std::max(delay, needs_[i].delay);
+        return delay;
+    }
+
+public:
+    double delay() const noexcept { return delay_; }
+
+    // content is the time of the refresh that started the game frame, ready is when its first
+    // image can be sent. The images fill every slot. Without a slot there are exactly multiplier.
+    std::span<const Output>
+    plan(double content, double ready, double slot, double multiplier) noexcept {
+        const double delta = content - previous_;
+        if (!started_ || delta <= 0 || delta > 100) {
+            *this = { };
+            started_ = true;
+            previous_ = content;
+            shown_ = ready;
+            delay_ = needed(ready, ready - content);
+            outputs_[0] = { content, 1, ready };
+            return { outputs_.data(), 1 };
+        }
+        const double step = slot ? slot : delta / multiplier, steps = delta / step;
+        // Put the images on the game frames if these take whole slots, so that all get shown.
+        const bool whole = std::abs(steps - std::round(steps)) < 0.02;
+        if (whole && !catching_)
+            next_ = 1;
+        double required = ready - previous_ - next_ * step;
+        if (whole && catching_ && required > delay_) {
+            catching_ = 0;
+            next_ = 1;
+            required = ready - previous_ - step;
+        }
+        // An image next to a game frame shows that frame.
+        const double margin = slot ? 0.2 : 1e-6;
+        size_t n = 0;
+        if (next_ <= steps + margin) {
+            // One long hitch must not delay everything after it for two seconds.
+            const double goal = std::min(needed(ready, required), required + 3 * step);
+            delay_ = std::max(delay_, required);
+            if (slot && !catching_ && delay_ - goal >= slot)
+                catching_ = 8;
+            while (next_ <= steps + margin && n < outputs_.size()) {
+                const double time = previous_ + next_ * step;
+                if (catching_) // The motion gets faster by an eighth, the stream keeps its rate.
+                    delay_ = std::max(goal, std::min(delay_, shown_ + step - time));
+                else if (delay_ > goal)
+                    delay_ = std::max(goal, delay_ - (slot ? 0.01 : 0.1) * step);
+                shown_ = time + delay_;
+                outputs_[n++] = { time, next_ < steps - margin ? next_ / steps : 1, shown_ };
+                next_ += catching_ ? 1.125 : 1;
+                if (catching_)
+                    --catching_;
+            }
+        }
+        next_ -= steps;
+        previous_ = content;
+        return { outputs_.data(), n };
+    }
+};
+
+// Tells SteamVR when to start the next game frame. A game that keeps missing its refresh gets a
+// lower rate that it can hold, since an uneven one costs more delay and never looks smooth.
+class Cadence {
+    double slot_ = 0, fastest_ = 1, slowest_ = 1, retry_ = 1;
+    double steps_ = 1, refresh_ = 0, changed_ = 0, hold_ = 3000;
+    uint32_t misses_ = 0;
+    int frames_ = -30; // The GPU clock is low at first and shaders get compiled.
+    bool faster_ = false;
+
+    void change(double time, double steps) noexcept {
+        steps_ = steps;
+        changed_ = time;
+        misses_ = frames_ = 0;
+    }
+
+public:
+    Cadence() = default;
+    // Steps are slots per game frame. After a repeated frame the game gets a refresh after retry.
+    Cadence(double slot, double fastest, double retry, bool adapt) noexcept
+        : slot_(slot)
+        , fastest_(fastest)
+        , slowest_(adapt ? std::max(fastest, std::floor(42 / slot)) : fastest)
+        , retry_(retry)
+        , steps_(fastest) { }
+
+    double slot() const noexcept { return slot_; }
+    double steps() const noexcept { return steps_; }
+    double slowest() const noexcept { return slowest_; }
+
+    // A game frame arrived, late if there were refreshes without a new one or if the GPU cannot
+    // keep up. busy is the part of the time that the GPU worked during the last second, 0 if
+    // unknown.
+    void frame(double time, bool late, double busy) noexcept {
+        // The GPU still has old work queued right after a change.
+        misses_ = misses_ << 1 | uint32_t(++frames_ > 3 && late);
+        const int recent = std::popcount(misses_ & 0x3fffffff);
+        const double faster = std::max(std::ceil(steps_) - 1, fastest_);
+        // Give up quickly on a higher rate that does not work out.
+        if (recent >= (faster_ && frames_ < 30 ? 2 : 4) && steps_ < slowest_) {
+            // Try a higher rate less often each time the game cannot hold it.
+            hold_ = faster_ && time - changed_ < 30000 ? std::min(2 * hold_, 60000.) : 3000;
+            faster_ = false;
+            change(time, std::min(std::floor(steps_) + 1, slowest_));
+        } else if (
+            steps_ > fastest_ && recent < 2
+            && time - changed_ > hold_
+            // The work per frame stays the same. Rarely try a close case too, because an
+            // idle GPU lowers its clock.
+            && busy * steps_ / faster < (time - changed_ > 60000 ? 1.1 : 0.9)
+        ) {
+            faster_ = true;
+            change(time, faster);
+        }
+    }
+
+    // Skip whole slots when late. A shifted grid would make the motion uneven.
+    double next(double time, bool repeated) noexcept {
+        double due = refresh_ + slot_ * (repeated ? retry_ : steps_);
+        if (!refresh_ || time - due > 100)
+            due = time;
+        else if (time - due > slot_ / 4)
+            due += slot_ * std::ceil((time - due) / slot_ - 0.25);
+        return refresh_ = due;
+    }
+};
+
+// The refreshes that started the latest game frames. Tracking samples reach us unevenly over the
+// network, so their own times are no use for spacing the images.
+class Refreshes {
+    struct Refresh {
+        double time;
+        uint64_t pose;
+    };
+    std::array<Refresh, 32> items_ { };
+    uint64_t count_ = 0, last_ = 0;
+
+    const Refresh& item(uint64_t i) const noexcept { return items_[i % items_.size()]; }
+
+public:
+    // pose is the newest one that SteamVR had at that time.
+    void add(double time, uint64_t pose) noexcept {
+        items_[count_++ % items_.size()] = { time, pose };
+    }
+
+    // A frame uses the newest pose right after its refresh. Returns 0 if that is too long ago.
+    double find(uint64_t pose) noexcept {
+        uint64_t found = 0;
+        for (uint64_t i = count_; i > 0 && count_ - i < items_.size(); --i) {
+            const uint64_t newest = item(i - 1).pose;
+            if (newest > pose)
+                continue;
+            // Several refreshes fit when no new pose arrived between them. Frames keep their order.
+            if (found && (newest < pose || i <= last_))
+                break;
+            found = i;
+        }
+        if (!found)
+            return 0;
+        last_ = found;
+        return item(found - 1).time;
+    }
+};
+} // namespace lsfg

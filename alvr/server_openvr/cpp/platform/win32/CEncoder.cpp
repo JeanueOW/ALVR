@@ -1,13 +1,10 @@
 #include "CEncoder.h"
 #include <cmath>
 
-CEncoder::CEncoder()
-    : m_bExiting(false)
-    , m_targetTimestampNs(0) {
-    m_encodeFinished.Set();
-}
+CEncoder::CEncoder() = default;
 
 CEncoder::~CEncoder() {
+    Stop();
     if (m_videoEncoder) {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
@@ -35,6 +32,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
     auto startEncoder = [&](std::shared_ptr<VideoEncoder> encoder, unsigned int bias = 0) {
         encoder->Initialize();
         m_videoEncoder = encoder;
+        m_frames = std::make_unique<FrameGeneration>(d3dRender, m_FrameRender, encoder);
 
         D3D11_TEXTURE2D_DESC desc;
         m_FrameRender->GetTexture()->GetDesc(&desc);
@@ -140,9 +138,13 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
 }
 
 void CEncoder::SetViewParams(
-    vr::HmdRect2_t projLeft, vr::HmdMatrix34_t, vr::HmdRect2_t projRight, vr::HmdMatrix34_t
+    vr::HmdRect2_t projLeft,
+    vr::HmdMatrix34_t leftEye,
+    vr::HmdRect2_t projRight,
+    vr::HmdMatrix34_t rightEye
 ) {
-    m_FrameRender->SetViewParams(projLeft, projRight);
+    auto lock = LockPresent();
+    m_frames->SetViewParams(projLeft, leftEye, projRight, rightEye);
 }
 
 bool CEncoder::CopyToStaging(
@@ -158,11 +160,25 @@ bool CEncoder::CopyToStaging(
 ) {
     m_presentationTime = presentationTime;
     m_targetTimestampNs = targetTimestampNs;
+    auto* shared = m_frames->SharedContext();
+    ContextLock lock(shared);
+    FfiFoveatedEncodingParams params = { };
     m_FrameRender->Startup();
 
     m_FrameRender->RenderFrame(
-        pTexture, bounds, poses, layerCount, recentering, targetTimestampNs, message, debugText
+        pTexture,
+        bounds,
+        poses,
+        layerCount,
+        recentering,
+        targetTimestampNs,
+        message,
+        debugText,
+        shared ? &params : nullptr
     );
+    if (shared) {
+        m_frames->Capture(layerCount ? poses[0] : vr::HmdMatrix34_t { }, params);
+    }
     return true;
 }
 
@@ -170,39 +186,28 @@ void CEncoder::Run() {
     Debug("CEncoder: Start thread. Id=%d\n", GetCurrentThreadId());
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_MOST_URGENT);
 
-    while (!m_bExiting) {
-        m_newFrameReady.Wait();
-        if (m_bExiting)
-            break;
-
-        if (m_FrameRender->GetTexture()) {
-            m_videoEncoder->Transmit(
-                m_FrameRender->GetTexture().Get(),
-                m_presentationTime,
-                m_targetTimestampNs,
-                m_scheduler.CheckIDRInsertion()
-            );
-        }
-
-        m_encodeFinished.Set();
-    }
+    m_frames->Run(m_scheduler);
 }
 
 void CEncoder::Stop() {
-    m_bExiting = true;
-    m_newFrameReady.Set();
-    Join();
+    if (m_frames) {
+        m_frames->Stop();
+        Join();
+        auto lock = LockPresent();
+        m_frames->Shutdown();
+    }
     m_FrameRender.reset();
 }
 
-void CEncoder::NewFrameReady() {
-    m_encodeFinished.Reset();
-    m_newFrameReady.Set();
+void CEncoder::NewFrameReady() { m_frames->Submit(m_presentationTime, m_targetTimestampNs); }
+
+void CEncoder::WaitForEncode() { m_frames->WaitForEncode(); }
+
+void CEncoder::OnStreamStart() {
+    auto lock = LockPresent();
+    m_frames->Reset();
+    m_scheduler.OnStreamStart();
 }
-
-void CEncoder::WaitForEncode() { m_encodeFinished.Wait(); }
-
-void CEncoder::OnStreamStart() { m_scheduler.OnStreamStart(); }
 
 void CEncoder::InsertIDR() { m_scheduler.InsertIDR(); }
 

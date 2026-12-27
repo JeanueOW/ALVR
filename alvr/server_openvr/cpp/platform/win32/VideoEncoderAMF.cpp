@@ -770,7 +770,10 @@ void VideoEncoderAMF::Transmit(
     ));
     ID3D11Texture2D* textureDX11 = (ID3D11Texture2D*)surface->GetPlaneAt(0)
                                        ->GetNative(); // no reference counting - do not Release()
-    m_d3dRender->GetContext()->CopyResource(textureDX11, pTexture);
+    {
+        ContextLock lock(m_sharedContext);
+        m_d3dRender->GetContext()->CopyResource(textureDX11, pTexture);
+    }
 
     amf_pts start_time = amf_high_precision_clock();
     surface->SetProperty(START_TIME_PROPERTY, start_time);

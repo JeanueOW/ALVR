@@ -19,6 +19,7 @@
 #include <iostream>
 #include <sstream>
 #include <string.h>
+#include "ContextLock.h"
 #include "NvCodecUtils.h"
 
 /**
@@ -117,14 +118,24 @@ public:
     */
     const NvEncInputFrame* GetNextInputFrame();
 
+    /**
+    *  @brief  This function adds an input buffer that can be filled at any time,
+    *  even while another one is being encoded. The encoder must be idle.
+    */
+    void* AddInput();
+
+    /**
+    *  @brief  This function returns the index of an added input buffer, or -1.
+    */
+    int FindInput(const void *pInput) const;
 
     /**
     *  @brief  This function is used to encode a frame.
     *  Applications must call EncodeFrame() function to encode the uncompressed
     *  data, which has been copied to an input buffer obtained from the
-    *  GetNextInputFrame() function.
+    *  GetNextInputFrame() function, or to the added input buffer nInput.
     */
-    virtual void EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams = nullptr);
+    virtual void EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams, ContextLock &lock, int nInput = -1);
 
     /**
     *  @brief  This function to flush the encoder queue.
@@ -327,7 +338,7 @@ protected:
     /**
     *  @brief This function is used to map the input buffers to NvEncodeAPI.
     */
-    void MapResources(uint32_t bfrIdx);
+    void MapResources(uint32_t bfrIdx, uint32_t inputIdx);
 
     /**
     *  @brief This function is used to wait for completion of encode command.
@@ -359,7 +370,7 @@ private:
     *  This is called by DoEncode() function. If there is buffering enabled,
     *  this may return without any output data.
     */
-    void GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer, std::vector<std::vector<uint8_t>> &vPacket, bool bOutputDelay);
+    void GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer, std::vector<std::vector<uint8_t>> &vPacket, bool bOutputDelay, ID3D11Multithread *context = nullptr);
 
     /**
     *  @brief This is a private function which is used to initialize the bitstream buffers.

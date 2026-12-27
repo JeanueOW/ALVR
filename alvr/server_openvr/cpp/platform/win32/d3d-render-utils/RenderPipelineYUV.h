@@ -18,7 +18,7 @@ public:
         ID3D11Buffer* shaderBuffer
     );
 
-    void Render();
+    void Render(ID3D11ShaderResourceView* input = nullptr);
 
 private:
     D3D11_VIEWPORT mViewportY;
