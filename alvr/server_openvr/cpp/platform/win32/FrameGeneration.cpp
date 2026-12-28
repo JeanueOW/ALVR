@@ -28,13 +28,16 @@ using Config = FfiFrameGenerationConfig;
 using Matrix = vr::HmdMatrix34_t;
 
 bool SameOptions(const Config& a, const Config& b) {
+    const bool fxfg = lsfg::is_fxfg(static_cast<lsfg::Algorithm>(a.algorithm));
     return a.enabled == b.enabled && a.algorithm == b.algorithm && a.adaptive == b.adaptive
-        && a.multiplier == b.multiplier && a.targetFps == b.targetFps && a.flowScale == b.flowScale
-        && a.uiDetection == b.uiDetection && a.uiThreshold == b.uiThreshold
-        && a.syncInterval == b.syncInterval && a.maxFrameLatency == b.maxFrameLatency
-        && a.baseFpsLimit == b.baseFpsLimit && a.queueTarget == b.queueTarget
-        && a.gpuQueuedFrames == b.gpuQueuedFrames && a.hdr == b.hdr
-        && strcmp(a.dllPath, b.dllPath) == 0;
+        && a.multiplier == b.multiplier && a.targetFps == b.targetFps
+        && a.uiDetection == b.uiDetection && a.syncInterval == b.syncInterval
+        && a.maxFrameLatency == b.maxFrameLatency && a.baseFpsLimit == b.baseFpsLimit
+        && a.queueTarget == b.queueTarget && a.gpuQueuedFrames == b.gpuQueuedFrames
+        && a.hdr == b.hdr
+        && (fxfg
+            || (a.flowScale == b.flowScale && a.uiThreshold == b.uiThreshold
+                && strcmp(a.dllPath, b.dllPath) == 0));
 }
 
 bool HotkeyDown(const Config& config) {
@@ -369,15 +372,19 @@ struct Generator {
         , foveated(ffr)
         , device(render.GetDevice())
         , load(render.GetDevice()) {
-        namespace fs = std::filesystem;
-        const auto& path = config.dllPath;
-        fs::path dll = *path ? fs::path(std::u8string(path, path + strlen(path)))
-                             : lsfg::steam::installed_dll();
-        std::error_code ec;
-        if (fs::is_directory(dll, ec))
-            dll /= L"Lossless.dll";
+        const auto alg = static_cast<lsfg::Algorithm>(config.algorithm);
+        const bool fxfg = lsfg::is_fxfg(alg);
         lsfg::ShaderPack pack;
-        Check(pack.load(dll));
+        if (!fxfg) {
+            namespace fs = std::filesystem;
+            const auto& path = config.dllPath;
+            fs::path dll = *path ? fs::path(std::u8string(path, path + strlen(path)))
+                                 : lsfg::steam::installed_dll();
+            std::error_code ec;
+            if (fs::is_directory(dll, ec))
+                dll /= L"Lossless.dll";
+            Check(pack.load(dll));
+        }
         source.GetDesc(&rgb);
         linear = rgb.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && !hdr && !ffr;
         SetRates();
@@ -388,16 +395,17 @@ struct Generator {
             format = DXGI_FORMAT_R8G8B8A8_UNORM;
         if (format == DXGI_FORMAT_R16G16B16A16_UNORM)
             format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        lsfg::GeneratorDesc desc { rgb.Width,
-                                   rgb.Height,
-                                   format,
-                                   linear ? lsfg::InputEncoding::ScRgbSdrRange
-                                          : lsfg::InputEncoding::Sdr,
-                                   static_cast<lsfg::Algorithm>(config.algorithm),
-                                   scale,
-                                   config.uiDetection,
-                                   config.uiThreshold };
-        Check(lsfg::FrameGenerator::build(device.Get(), pack, desc, engine));
+        const auto encoding = linear                  ? lsfg::InputEncoding::ScRgbSdrRange
+            : (fxfg && hdr && format == DXGI_FORMAT_R10G10B10A2_UNORM)
+            ? lsfg::InputEncoding::Hdr10Pq
+            : lsfg::InputEncoding::Sdr;
+        lsfg::GeneratorDesc desc { rgb.Width,     rgb.Height,         format,
+                                   encoding,      alg,                scale,
+                                   config.uiDetection, config.uiThreshold };
+        if (fxfg)
+            Check(lsfg::FrameGenerator::build_fxfg(device.Get(), desc, engine));
+        else
+            Check(lsfg::FrameGenerator::build(device.Get(), pack, desc, engine));
         ComPtr<ID3D11Device5> device5;
         Check(device.As(&device5), "D3D11 fences are unavailable");
         auto createFence = [&](ComPtr<ID3D11Fence>& fence) {
@@ -672,7 +680,8 @@ struct FrameGeneration::Impl {
         // must not rebuild the generator and interrupt a running stream.
         if (!config.adaptive && config.baseFpsLimit == 0)
             config.syncInterval = 0;
-        if ((!config.adaptive && config.multiplier <= 1) || (settings->m_enableHdr && !config.hdr))
+        if ((!config.adaptive && config.multiplier <= 1) || (settings->m_enableHdr && !config.hdr)
+            || config.algorithm > unsigned(lsfg::Algorithm::FxfgPerformance))
             config.enabled = false;
         if (active && active->failed) {
             failed = active->config;
@@ -700,19 +709,34 @@ struct FrameGeneration::Impl {
                         ContextLock lock(active->shared.Get());
                         active->engine->activate();
                     }
-                    const char* names[] = { "LSFG 4", "LSFG 3.1", "LSFG 3.1 Performance" };
+                    const char* names[] = { "LSFG 4",           "LSFG 3.1",
+                                            "LSFG 3.1 Performance", "FXFG Standard",
+                                            "FXFG Balanced",    "FXFG Performance" };
                     char title[160];
-                    snprintf(
-                        title,
-                        sizeof(title),
-                        "%s, %.3g%s, %ux%u, flow %.0f%%",
-                        names[config.algorithm],
-                        config.adaptive ? active->output : config.multiplier,
-                        config.adaptive ? " FPS" : "x",
-                        active->rgb.Width,
-                        active->rgb.Height,
-                        active->scale * 100
-                    );
+                    if (lsfg::is_fxfg(static_cast<lsfg::Algorithm>(config.algorithm))) {
+                        snprintf(
+                            title,
+                            sizeof(title),
+                            "%s, %.3g%s, %ux%u",
+                            names[config.algorithm],
+                            config.adaptive ? active->output : config.multiplier,
+                            config.adaptive ? " FPS" : "x",
+                            active->rgb.Width,
+                            active->rgb.Height
+                        );
+                    } else {
+                        snprintf(
+                            title,
+                            sizeof(title),
+                            "%s, %.3g%s, %ux%u, flow %.0f%%",
+                            names[config.algorithm],
+                            config.adaptive ? active->output : config.multiplier,
+                            config.adaptive ? " FPS" : "x",
+                            active->rgb.Width,
+                            active->rgb.Height,
+                            active->scale * 100
+                        );
+                    }
                     Info("Frame generation started: %s", title);
                     timing.Open(title);
                     lastReport = lsfg::now();
@@ -983,7 +1007,9 @@ struct FrameGeneration::Impl {
                     Check(g.engine->push_frame(slot.input.Get()));
                     prepared = true;
                 };
-                if (g.config.algorithm != unsigned(lsfg::Algorithm::Lsfg4) && g.config.uiDetection)
+                const bool lsfg3 = g.config.algorithm == unsigned(lsfg::Algorithm::Lsfg3Balanced)
+                    || g.config.algorithm == unsigned(lsfg::Algorithm::Lsfg3Performance);
+                if (lsfg3 && g.config.uiDetection)
                     prepare();
                 for (auto& output : plan) {
                     const Image* image = &slot;

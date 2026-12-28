@@ -709,6 +709,12 @@ pub enum FrameGenerationAlgorithm {
     Lsfg3,
     #[schema(strings(display_name = "LSFG 3.1 Performance"))]
     Lsfg3Performance,
+    #[schema(strings(display_name = "FXFG Standard"))]
+    FxfgStandard,
+    #[schema(strings(display_name = "FXFG Balanced"))]
+    FxfgBalanced,
+    #[schema(strings(display_name = "FXFG Performance"))]
+    FxfgPerformance,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
@@ -767,7 +773,7 @@ pub enum FrameGenerationBaseLimit {
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct FrameGenerationConfig {
     #[schema(strings(
-        help = "Start with LSFG 4. Try LSFG 3.1 if you see artifacts, or Performance if your GPU struggles to keep up."
+        help = "LSFG modes require Lossless Scaling (Lossless.dll). FXFG (Frayxel) modes are built-in and open-source with no external DLL required: use Standard for best quality, Balanced for slightly faster full-res flow, or Performance for lowest GPU cost."
     ))]
     #[schema(flag = "real-time")]
     pub algorithm: FrameGenerationAlgorithm,
@@ -779,14 +785,14 @@ pub struct FrameGenerationConfig {
     pub mode: FrameGenerationMode,
 
     #[schema(strings(
-        help = "Sets the resolution used to track motion. Auto aims for 1080 pixels high after foveated encoding, rounded to the nearest 5% between 25% and 100%. Lower it to save GPU time or raise it for finer motion detail."
+        help = "LSFG only. Sets the resolution used to track motion. Auto aims for 1080 pixels high after foveated encoding, rounded to the nearest 5% between 25% and 100%. Lower it to save GPU time or raise it for finer motion detail."
     ))]
     #[schema(flag = "real-time")]
     pub flow_scale: FrameGenerationFlowScale,
 
     #[schema(strings(
         display_name = "UI detection",
-        help = "Keep text and other fixed displays steady as you turn your head. Turn off if moving objects appear stuck."
+        help = "Keep text and other fixed displays steady as you turn your head (used by LSFG and head-rotation warp; FXFG Standard/Balanced also protect stationary HUD automatically). Turn off if moving objects appear stuck."
     ))]
     #[schema(flag = "real-time")]
     pub ui_detection: bool,
@@ -845,7 +851,7 @@ pub struct FrameGenerationConfig {
 
     #[schema(strings(
         display_name = "Lossless.dll path",
-        help = "Leave empty to find Lossless Scaling through Steam. If it cannot be found, enter the path to Lossless.dll or its folder."
+        help = "LSFG only (not needed for FXFG). Leave empty to find Lossless Scaling through Steam. If it cannot be found, enter the path to Lossless.dll or its folder."
     ))]
     #[schema(flag = "real-time")]
     pub lossless_dll_path: String,

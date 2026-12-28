@@ -17,8 +17,18 @@ struct Status {
     explicit operator bool() const noexcept { return SUCCEEDED(hr); }
 };
 
-enum class Algorithm { Lsfg4, Lsfg3Balanced, Lsfg3Performance };
-enum class InputEncoding { Sdr, ScRgbHdr, ScRgbSdrRange };
+enum class Algorithm {
+    Lsfg4,
+    Lsfg3Balanced,
+    Lsfg3Performance,
+    FxfgStandard,
+    FxfgBalanced,
+    FxfgPerformance,
+};
+inline bool is_fxfg(Algorithm algorithm) noexcept {
+    return algorithm >= Algorithm::FxfgStandard && algorithm <= Algorithm::FxfgPerformance;
+}
+enum class InputEncoding { Sdr, ScRgbHdr, ScRgbSdrRange, Hdr10Pq };
 
 struct GeneratorDesc {
     uint32_t width, height;
@@ -52,6 +62,9 @@ public:
         const ShaderPack& pack,
         const GeneratorDesc& desc,
         std::unique_ptr<FrameGenerator>& result
+    ) noexcept;
+    static Status build_fxfg(
+        ID3D11Device* device, const GeneratorDesc& desc, std::unique_ptr<FrameGenerator>& result
     ) noexcept;
     virtual void activate() noexcept = 0;
     // Supply a non-MSAA 2D SRV of the configured size, using UNORM (not sRGB)

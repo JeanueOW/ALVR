@@ -58,4 +58,5 @@ private:
 };
 std::unique_ptr<FrameGenerator> make_four(ID3D11Device*, const ShaderPack&, const GeneratorDesc&);
 std::unique_ptr<FrameGenerator> make_three(ID3D11Device*, const ShaderPack&, const GeneratorDesc&);
+std::unique_ptr<FrameGenerator> make_frayxel(ID3D11Device*, const GeneratorDesc&);
 } // namespace lsfg::detail

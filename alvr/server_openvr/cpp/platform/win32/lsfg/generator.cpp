@@ -29,6 +29,26 @@ Status FrameGenerator::build(
     return { E_OUTOFMEMORY, "Generator initialization failed" };
 }
 
+Status FrameGenerator::build_fxfg(
+    ID3D11Device* device, const GeneratorDesc& desc, std::unique_ptr<FrameGenerator>& result
+) noexcept try {
+    result.reset();
+    if (!device || desc.width < 32 || desc.height < 32 || desc.width > 16384 || desc.height > 16384
+        || !is_fxfg(desc.algorithm) || desc.encoding < InputEncoding::Sdr
+        || desc.encoding > InputEncoding::Hdr10Pq)
+        return { E_INVALIDARG, "Invalid FXFG generator parameters" };
+    if (desc.color_format != DXGI_FORMAT_R8G8B8A8_UNORM
+        && desc.color_format != DXGI_FORMAT_R10G10B10A2_UNORM
+        && desc.color_format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+        return { E_INVALIDARG, "Unsupported color format" };
+    result = detail::make_frayxel(device, desc);
+    return { };
+} catch (Status error) {
+    return error;
+} catch (...) {
+    return { E_OUTOFMEMORY, "FXFG generator initialization failed" };
+}
+
 namespace detail {
     static void check(HRESULT hr, const char* reason) {
         if (FAILED(hr))
