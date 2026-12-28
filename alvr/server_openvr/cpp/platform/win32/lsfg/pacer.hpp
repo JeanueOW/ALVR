@@ -98,6 +98,7 @@ class Cadence {
     double steps_ = 1, refresh_ = 0, started_ = 0, changed_ = 0, hold_ = 3000;
     uint32_t misses_ = 0;
     int frames_ = 0;
+    bool adapt_ = false;
     bool faster_ = false;
     std::array<double, 4> observed_ { };
     unsigned observedCount_ = 0;
@@ -118,16 +119,26 @@ public:
         , fastest_(fastest)
         , slowest_(adapt ? std::max(fastest, std::floor(100 / slot + 1e-6)) : fastest)
         , retry_(retry)
-        , steps_(fastest) { }
+        , steps_(fastest)
+        , adapt_(adapt) { }
 
     double slot() const noexcept { return slot_; }
     double steps() const noexcept { return steps_; }
     double slowest() const noexcept { return slowest_; }
+    bool adapts() const noexcept { return adapt_; }
 
     // A game frame arrived, late if there were refreshes without a new one or if the GPU cannot
     // keep up. busy is the part of the time that the GPU worked during the last second, 0 if
-    // unknown. observedSteps is the measured game interval in output slots, 0 if unknown.
-    void frame(double time, bool late, double busy, double observedSteps = 0) noexcept {
+    // unknown; gameBusy excludes our own frame generation process so stepping up to native rate
+    // (where frame generation is bypassed) does not count LSFG cost that will disappear.
+    void frame(
+        double time,
+        bool late,
+        double busy,
+        double observedSteps = 0,
+        double gameBusy = 0,
+        bool bypassAtOne = false
+    ) noexcept {
         if (!started_)
             started_ = time;
         // Ignore the first 500 ms after startup (low GPU clocks, shader compilation) and the
@@ -139,6 +150,12 @@ public:
             observed_[observedCount_++ % observed_.size()] = observedSteps;
         const int recent = std::popcount(misses_ & 0x3fffffff);
         const double faster = std::max(std::ceil(steps_) - 1, fastest_);
+        const bool toBypass = bypassAtOne && faster <= 1.0 + 1e-6;
+        // When stepping up to native rate with auto-bypass, LSFG overhead drops to zero and only
+        // lightweight YUV conversion remains, so scale the game's GPU load instead of total load.
+        const double predicted = toBypass
+            ? (busy > 0 ? gameBusy * steps_ / faster + 0.05 : 0)
+            : busy * steps_ / faster;
         // Give up quickly on a higher rate that does not work out.
         if (recent >= (faster_ && frames_ < 30 ? 2 : 4) && steps_ < slowest_) {
             // Try a higher rate less often each time the game cannot hold it.
@@ -154,11 +171,10 @@ public:
         } else if (
             steps_ > fastest_ && recent < 2
             && time - changed_
-                > (faster_ && recent == 0 && frames_ >= 12 && busy * steps_ / faster < 0.75 ? 1000.
-                                                                                           : hold_)
+                > (faster_ && recent == 0 && frames_ >= 12 && predicted < 0.75 ? 1000. : hold_)
             // The work per frame stays the same. Rarely try a close case too, because an
             // idle GPU lowers its clock.
-            && busy * steps_ / faster < (time - changed_ > 60000 ? 1.1 : 0.9)
+            && predicted < (time - changed_ > 60000 ? 1.1 : 0.9)
         ) {
             faster_ = true;
             change(time, faster);
