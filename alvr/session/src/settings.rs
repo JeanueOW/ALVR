@@ -137,6 +137,14 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
     #[schema(flag = "steamvr-restart")]
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     pub center_quality_bias: u32,
+    #[schema(strings(
+        display_name = "Slices",
+        help = "Splits each H.264/HEVC frame into horizontal slices and streams completed slices over the network while later slices are still encoding (NVENC sub-frame write). Set to 1 to disable."
+    ))]
+    #[schema(gui(slider(min = 1, max = 8, step = 1)))]
+    #[schema(flag = "steamvr-restart")]
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    pub slices: u32,
     #[schema(flag = "steamvr-restart")]
     pub low_delay_key_frame_scale: i64,
     #[schema(flag = "steamvr-restart")]
@@ -2061,6 +2069,7 @@ pub fn session_settings_default() -> SettingsDefault {
                         variant: NvencAdaptiveQuantizationModeDefaultVariant::Spatial,
                     },
                     center_quality_bias: 2,
+                    slices: 4,
                     low_delay_key_frame_scale: -1,
                     refresh_rate: -1,
                     enable_intra_refresh: false,
@@ -2473,7 +2482,7 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             server_buffer_config: socket_buffer_config.clone(),
             client_buffer_config: socket_buffer_config,
-            max_queued_server_video_frames: 1024,
+            max_queued_server_video_frames: 3,
             avoid_video_glitching: false,
             minimum_idr_interval_ms: 100,
             enable_on_connect_script: false,

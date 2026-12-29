@@ -353,6 +353,14 @@ impl StreamRenderer {
         }
     }
 
+    pub fn evict_hardware_buffers(&self, buffers: &[*mut c_void]) {
+        self.staging_renderer.evict_hardware_buffers(buffers);
+    }
+
+    pub fn invalidate_hardware_buffers(&self) {
+        self.staging_renderer.clear_hardware_buffers();
+    }
+
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
     ///
     /// # Safety
@@ -439,11 +447,15 @@ impl StreamRenderer {
 
             let transform = proj_mat * view_mat * model_mat;
 
-            let transform_bytes = transform
-                .to_cols_array()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>();
+            let mut transform_bytes = [0u8; 64];
+            for (dst, val) in transform_bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(transform.to_cols_array())
+            {
+                *dst = val.to_le_bytes();
+            }
 
             render_pass.set_pipeline(&self.pipeline);
             render_pass.set_immediates(TRANSFORM_CONST_OFFSET, &transform_bytes);

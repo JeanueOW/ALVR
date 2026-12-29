@@ -45,7 +45,8 @@ public:
         uint64_t presentationTime,
         uint64_t targetTimestampNs,
         const std::string& message,
-        const std::string& debugText
+        const std::string& debugText,
+        ID3D11ShaderResourceView* pSrvs[][2] = nullptr
     );
 
     virtual void Run();

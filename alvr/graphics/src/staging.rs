@@ -5,7 +5,10 @@ use alvr_common::{
     warn,
 };
 use glow::{self as gl, HasContext};
-use std::{cell::RefCell, ffi::c_void, rc::Rc};
+use khronos_egl as egl;
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, rc::Rc};
+
+const MAX_CACHED_EGL_IMAGES: usize = 16;
 
 const CHECK_VIEW_SIZE: i32 = 32;
 const CHECK_SIZE: IVec2 = IVec2::new(2 * CHECK_VIEW_SIZE, CHECK_VIEW_SIZE);
@@ -277,8 +280,12 @@ impl YuvRenderer {
             gl.bind_texture(gl::TEXTURE_2D, None);
             gl.active_texture(gl::TEXTURE0);
         }
-        check_gl(gl)?;
-        self.frames = self.frames.saturating_add(1);
+        let next_frame = self.frames.saturating_add(1);
+        let validate = self.frames == 0 || matches!(next_frame, 1 | 120 | 1200);
+        if cfg!(debug_assertions) || validate {
+            check_gl(gl)?;
+        }
+        self.frames = next_frame;
         if matches!(self.frames, 1 | 120 | 1200) {
             let difference = self.compare(staging)?;
             ensure!(
@@ -361,6 +368,13 @@ pub struct StagingRenderer {
     framebuffers: [gl::Framebuffer; 2],
     viewport_size: IVec2,
     yuv: RefCell<Option<YuvRenderer>>,
+    egl_images: RefCell<HashMap<usize, egl::EGLImage>>,
+}
+
+impl Drop for StagingRenderer {
+    fn drop(&mut self) {
+        self.clear_hardware_buffers();
+    }
 }
 
 impl StagingRenderer {
@@ -413,6 +427,7 @@ impl StagingRenderer {
             framebuffers,
             viewport_size,
             yuv: RefCell::new(yuv),
+            egl_images: RefCell::new(HashMap::with_capacity(MAX_CACHED_EGL_IMAGES)),
         })
     }
 
@@ -420,41 +435,94 @@ impl StagingRenderer {
         self.yuv.borrow().is_some()
     }
 
+    pub fn evict_hardware_buffers(&self, buffers: &[*mut c_void]) {
+        if buffers.is_empty() {
+            return;
+        }
+        let mut cache = self.egl_images.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        let context = &self.resources.context;
+        let mut made_current = false;
+        for &ptr in buffers {
+            if let Some(image) = cache.remove(&(ptr as usize)) {
+                if !made_current {
+                    context.make_current();
+                    made_current = true;
+                }
+                unsafe { context.destroy_egl_image(image) };
+            }
+        }
+    }
+
+    pub fn clear_hardware_buffers(&self) {
+        let mut cache = self.egl_images.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        let context = &self.resources.context;
+        context.make_current();
+        for (_, image) in cache.drain() {
+            unsafe { context.destroy_egl_image(image) };
+        }
+    }
+
     pub fn render(&self, hardware_buffer: *mut c_void) {
+        if hardware_buffer.is_null() {
+            return;
+        }
         let context = &self.resources.context;
         let gl = &context.gl_context;
         context.make_current();
 
+        let image = {
+            let mut cache = self.egl_images.borrow_mut();
+            let key = hardware_buffer as usize;
+            if let Some(&cached) = cache.get(&key) {
+                cached
+            } else {
+                if cache.len() >= MAX_CACHED_EGL_IMAGES {
+                    for (_, old_image) in cache.drain() {
+                        unsafe { context.destroy_egl_image(old_image) };
+                    }
+                }
+                let Some(created) =
+                    (unsafe { context.create_ahardwarebuffer_image(hardware_buffer) })
+                else {
+                    return;
+                };
+                cache.insert(key, created);
+                created
+            }
+        };
+
         unsafe {
             ck!(gl.active_texture(gl::TEXTURE0));
             ck!(gl.bind_sampler(0, None));
-            context.render_ahardwarebuffer_using_texture(
-                hardware_buffer,
-                self.surface_texture,
-                || {
-                    gl.disable(gl::SCISSOR_TEST);
-                    gl.disable(gl::STENCIL_TEST);
-                    gl.disable(gl::DEPTH_TEST);
-                    gl.disable(gl::BLEND);
-                    gl.disable(gl::CULL_FACE);
+            context.bind_egl_image_to_external_texture(self.surface_texture, image);
 
-                    let mut yuv = self.yuv.borrow_mut();
-                    if let Some(renderer) = yuv.as_mut()
-                        && let Err(error) = renderer.render(self)
-                    {
-                        warn!("Precise chroma disabled for this stream: {error}");
-                        *yuv = None;
-                        set_external_filter(gl, gl::LINEAR);
-                    }
-                    if yuv.is_none() {
-                        self.legacy.draw(gl, self.framebuffers, self.viewport_size);
-                    }
+            gl.disable(gl::SCISSOR_TEST);
+            gl.disable(gl::STENCIL_TEST);
+            gl.disable(gl::DEPTH_TEST);
+            gl.disable(gl::BLEND);
+            gl.disable(gl::CULL_FACE);
 
-                    gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None);
-                    gl.bind_framebuffer(gl::FRAMEBUFFER, None);
-                    gl.use_program(None);
-                },
-            )
+            let mut yuv = self.yuv.borrow_mut();
+            if let Some(renderer) = yuv.as_mut()
+                && let Err(error) = renderer.render(self)
+            {
+                warn!("Precise chroma disabled for this stream: {error}");
+                *yuv = None;
+                set_external_filter(gl, gl::LINEAR);
+            }
+            if yuv.is_none() {
+                self.legacy.draw(gl, self.framebuffers, self.viewport_size);
+            }
+
+            gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None);
+            gl.bind_framebuffer(gl::FRAMEBUFFER, None);
+            gl.use_program(None);
         };
     }
 }

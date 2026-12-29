@@ -22,8 +22,18 @@ impl FrameSelector {
         let first = timestamps.clone().next()?;
         let depth = timestamps.len() as f32;
         self.average_depth += (depth - self.average_depth) * (1.0 - weight);
-        // Never discard the only available frame, even after a burst.
-        let fifo = usize::from(timestamps.len() > 1 && self.average_depth > max_depth);
+        // Never discard the only available frame, even after a burst. When average_depth exceeds
+        // max_depth by more than one frame, drain the extra backlog immediately and adjust
+        // average_depth so the next refresh does not over-drop an already drained queue.
+        let fifo = if timestamps.len() > 1 && self.average_depth > max_depth {
+            let drop = ((self.average_depth - max_depth).ceil() as usize)
+                .max(1)
+                .min(timestamps.len() - 1);
+            self.average_depth = (self.average_depth - drop as f32).max(1.0);
+            drop
+        } else {
+            0
+        };
         let Some((vsync, period)) = timing.filter(|(_, period)| !period.is_zero()) else {
             self.last_vsync = None;
             return Some(fifo);
@@ -125,10 +135,13 @@ mod tests {
             );
         }
         assert!(!selector.above_refresh);
+        // average_depth rises from 2.0 to 3.0 on a 4-frame burst with max_depth=1.0, so it drains
+        // 2 stale frames at once (leaving 1 fresh frame) instead of lingering across refreshes.
         assert_eq!(
             selector.select([PERIOD; 4].into_iter(), None, 1.0, 0.5),
-            Some(1)
+            Some(2)
         );
+        // After draining, average_depth is reduced so a normal 1-frame queue does not drop again.
         assert_eq!(
             selector.select([PERIOD].into_iter(), None, 1.0, 0.9),
             Some(0)

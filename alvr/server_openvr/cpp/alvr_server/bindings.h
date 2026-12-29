@@ -157,6 +157,7 @@ struct Settings {
     bool m_amdBitrateCorruptionFix;
     unsigned int m_nvencQualityPreset;
     unsigned int m_nvencCenterQualityBias;
+    unsigned int m_nvencSlices;
     unsigned int m_rateControlMode;
     bool m_fillerData;
     unsigned int m_entropyCoding;
@@ -242,6 +243,14 @@ extern "C" void DriverReadyIdle(bool setDefaultChaprone);
 extern "C" void SetVideoConfigNals(const unsigned char* configBuffer, int len, int codec);
 extern "C" void
 VideoSend(unsigned long long targetTimestampNs, unsigned char* buf, int len, bool isIdr);
+extern "C" void VideoSendSlice(
+    unsigned long long targetTimestampNs,
+    unsigned char* buf,
+    int len,
+    bool isIdr,
+    unsigned char sliceIndex,
+    bool isLastSlice
+);
 extern "C" void
 HapticsSend(unsigned long long path, float duration_s, float frequency, float amplitude);
 extern "C" void ShutdownRuntime();
@@ -258,6 +267,7 @@ extern "C" void ReportPresent(
     unsigned long long timestamp_ns, unsigned long long offset_ns, unsigned long long hold_ns
 );
 extern "C" void WaitForFramePacing();
+extern "C" double GetPhaseNudgeMs();
 extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
@@ -302,6 +312,9 @@ extern "C" void SetChaperoneArea(float areaWidth, float areaHeight);
 extern "C" void CaptureFrame();
 
 // NalParsing.cpp
+bool ExtractVideoConfigNals(int codec, unsigned char*& buf, int& len);
+bool HasCompleteConfigHeaders(int codec, const unsigned char* buf, int len);
+bool StartsWithConfigHeader(int codec, const unsigned char* buf, int len);
 void ParseFrameNals(
     int codec, unsigned char* buf, int len, unsigned long long targetTimestampNs, bool isIdr
 );

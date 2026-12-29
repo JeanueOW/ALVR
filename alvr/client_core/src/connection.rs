@@ -53,7 +53,106 @@ const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+const MAX_UNREAD_VIDEO_PACKETS: usize = 24; // Holds up to 3 frames of 8 sub-frame slices
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
+
+#[derive(Default)]
+struct VideoFrameAssembler {
+    timestamp: Option<Duration>,
+    expected_slice_index: u8,
+    is_idr: bool,
+    metadata: Option<VideoFrameMetadata>,
+    buffer: Vec<u8>,
+}
+
+enum AssembleOutcome<'a> {
+    Pending {
+        prior_loss: bool,
+    },
+    Ready {
+        timestamp: Duration,
+        metadata: VideoFrameMetadata,
+        is_idr: bool,
+        prior_loss: bool,
+        nal: &'a [u8],
+    },
+    Incomplete,
+}
+
+impl VideoFrameAssembler {
+    fn reset(&mut self) {
+        self.timestamp = None;
+        self.expected_slice_index = 0;
+        self.is_idr = false;
+        self.metadata = None;
+        self.buffer.clear();
+    }
+
+    fn push<'a>(
+        &'a mut self,
+        header: &VideoPacketHeader,
+        nal: &'a [u8],
+        had_packet_loss: bool,
+    ) -> AssembleOutcome<'a> {
+        let metadata = VideoFrameMetadata {
+            view_params: header.global_view_params,
+            foveation_center_shifts: header.foveation_center_shifts,
+        };
+
+        // Fast zero-copy path for whole-frame packets (slices == 1).
+        if header.slice_index == 0 && header.is_last_slice {
+            self.reset();
+            return AssembleOutcome::Ready {
+                timestamp: header.timestamp,
+                metadata,
+                is_idr: header.is_idr,
+                prior_loss: had_packet_loss && !header.is_idr,
+                nal,
+            };
+        }
+
+        if header.slice_index == 0 {
+            let had_unfinished = self.timestamp.is_some();
+            self.buffer.clear();
+            self.buffer.extend_from_slice(nal);
+            self.timestamp = Some(header.timestamp);
+            self.expected_slice_index = 1;
+            self.is_idr = header.is_idr;
+            self.metadata = Some(metadata);
+            return AssembleOutcome::Pending {
+                prior_loss: (had_packet_loss || had_unfinished) && !header.is_idr,
+            };
+        }
+
+        if had_packet_loss
+            || self.timestamp != Some(header.timestamp)
+            || header.slice_index != self.expected_slice_index
+        {
+            self.reset();
+            return AssembleOutcome::Incomplete;
+        }
+
+        self.buffer.extend_from_slice(nal);
+        self.expected_slice_index = self.expected_slice_index.saturating_add(1);
+
+        if header.is_last_slice {
+            let timestamp = self.timestamp.take().unwrap();
+            let metadata = self.metadata.take().unwrap_or(metadata);
+            let is_idr = self.is_idr;
+            self.expected_slice_index = 0;
+            self.is_idr = false;
+            return AssembleOutcome::Ready {
+                timestamp,
+                metadata,
+                is_idr,
+                prior_loss: false,
+                nal: &self.buffer,
+            };
+        }
+
+        AssembleOutcome::Pending { prior_loss: false }
+    }
+}
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 
@@ -245,10 +344,11 @@ fn connection_pipeline(
         let mut video_receiver = socket.subscribe_to_stream::<VideoPacketHeader>(
             VIDEO,
             preferred_transports.video,
-            MAX_UNREAD_PACKETS,
+            MAX_UNREAD_VIDEO_PACKETS,
         );
         move || {
             let mut stream_corrupted = true;
+            let mut assembler = VideoFrameAssembler::default();
             while is_streaming(&ctx) {
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
@@ -259,13 +359,45 @@ fn connection_pipeline(
                     return;
                 };
 
+                let had_loss = data.had_packet_loss();
+                let (timestamp, metadata, frame_is_idr, prior_loss, frame_nal) =
+                    match assembler.push(&header, nal, had_loss) {
+                        AssembleOutcome::Pending { prior_loss } => {
+                            if header.is_idr && header.slice_index == 0 {
+                                stream_corrupted = false;
+                            } else if prior_loss {
+                                stream_corrupted = true;
+                                if let Some(sender) = &mut *ctx.control_sender.lock() {
+                                    sender.send_header(&ClientControlPacket::RequestIdr).ok();
+                                }
+                                warn!("Network dropped video packet");
+                            }
+                            continue;
+                        }
+                        AssembleOutcome::Incomplete => {
+                            stream_corrupted = true;
+                            if let Some(sender) = &mut *ctx.control_sender.lock() {
+                                sender.send_header(&ClientControlPacket::RequestIdr).ok();
+                            }
+                            warn!("Network dropped video slice");
+                            continue;
+                        }
+                        AssembleOutcome::Ready {
+                            timestamp,
+                            metadata,
+                            is_idr,
+                            prior_loss,
+                            nal,
+                        } => (timestamp, metadata, is_idr, prior_loss, nal),
+                    };
+
                 if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-                    stats.report_video_packet_received(header.timestamp);
+                    stats.report_video_packet_received(timestamp);
                 }
 
-                if header.is_idr {
+                if frame_is_idr {
                     stream_corrupted = false;
-                } else if data.had_packet_loss() {
+                } else if prior_loss {
                     stream_corrupted = true;
                     if let Some(sender) = &mut *ctx.control_sender.lock() {
                         sender.send_header(&ClientControlPacket::RequestIdr).ok();
@@ -277,13 +409,7 @@ fn connection_pipeline(
                     // Metadata must be available before the decoder can return this frame.
                     {
                         let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
-                        queue_mut.push_back((
-                            header.timestamp,
-                            VideoFrameMetadata {
-                                view_params: header.global_view_params,
-                                foveation_center_shifts: header.foveation_center_shifts,
-                            },
-                        ));
+                        queue_mut.push_back((timestamp, metadata));
 
                         while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
                             queue_mut.pop_front();
@@ -294,7 +420,7 @@ fn connection_pipeline(
                         .decoder_callback
                         .lock()
                         .as_mut()
-                        .is_some_and(|callback| callback(header.timestamp, nal));
+                        .is_some_and(|callback| callback(timestamp, frame_nal));
 
                     if !submitted {
                         stream_corrupted = true;
@@ -614,4 +740,101 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_common::ViewParams;
+
+    fn hdr(ts_ms: u64, is_idr: bool, slice_index: u8, is_last_slice: bool) -> VideoPacketHeader {
+        VideoPacketHeader {
+            timestamp: Duration::from_millis(ts_ms),
+            global_view_params: [ViewParams::DUMMY; 2],
+            foveation_center_shifts: None,
+            is_idr,
+            slice_index,
+            is_last_slice,
+        }
+    }
+
+    #[test]
+    fn assembles_single_and_multi_slice_frames() {
+        let mut a = VideoFrameAssembler::default();
+
+        // Single-slice fast path
+        match a.push(&hdr(10, true, 0, true), b"full", false) {
+            AssembleOutcome::Ready {
+                timestamp,
+                is_idr,
+                prior_loss,
+                nal,
+                ..
+            } => {
+                assert_eq!(timestamp, Duration::from_millis(10));
+                assert!(is_idr);
+                assert!(!prior_loss);
+                assert_eq!(nal, b"full");
+            }
+            _ => panic!("expected Ready"),
+        }
+
+        // 4-slice frame
+        assert!(matches!(
+            a.push(&hdr(20, false, 0, false), b"s0", false),
+            AssembleOutcome::Pending { prior_loss: false }
+        ));
+        assert!(matches!(
+            a.push(&hdr(20, false, 1, false), b"s1", false),
+            AssembleOutcome::Pending { prior_loss: false }
+        ));
+        assert!(matches!(
+            a.push(&hdr(20, false, 2, false), b"s2", false),
+            AssembleOutcome::Pending { prior_loss: false }
+        ));
+        match a.push(&hdr(20, false, 3, true), b"s3", false) {
+            AssembleOutcome::Ready {
+                timestamp,
+                is_idr,
+                prior_loss,
+                nal,
+                ..
+            } => {
+                assert_eq!(timestamp, Duration::from_millis(20));
+                assert!(!is_idr);
+                assert!(!prior_loss);
+                assert_eq!(nal, b"s0s1s2s3");
+            }
+            _ => panic!("expected Ready"),
+        }
+
+        // Missing middle slice drops the broken frame cleanly
+        assert!(matches!(
+            a.push(&hdr(30, false, 0, false), b"a0", false),
+            AssembleOutcome::Pending { prior_loss: false }
+        ));
+        assert!(matches!(
+            a.push(&hdr(30, false, 2, true), b"a2", true),
+            AssembleOutcome::Incomplete
+        ));
+
+        // Next IDR frame recovers cleanly even with prior_loss flag on slice 0
+        assert!(matches!(
+            a.push(&hdr(40, true, 0, false), b"idr0", true),
+            AssembleOutcome::Pending { prior_loss: false }
+        ));
+        match a.push(&hdr(40, true, 1, true), b"idr1", false) {
+            AssembleOutcome::Ready {
+                timestamp,
+                is_idr,
+                nal,
+                ..
+            } => {
+                assert_eq!(timestamp, Duration::from_millis(40));
+                assert!(is_idr);
+                assert_eq!(nal, b"idr0idr1");
+            }
+            _ => panic!("expected Ready"),
+        }
+    }
 }

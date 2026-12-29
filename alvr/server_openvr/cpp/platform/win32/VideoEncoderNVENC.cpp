@@ -5,6 +5,7 @@
 #include "alvr_server/Logger.h"
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
+#include <algorithm>
 #include <dxgi1_2.h>
 
 VideoEncoderNVENC::VideoEncoderNVENC(
@@ -13,6 +14,7 @@ VideoEncoderNVENC::VideoEncoderNVENC(
     : m_pD3DRender(pD3DRender)
     , m_frameRender(frameRender)
     , m_centerQualityBias(0)
+    , m_sliceCount(std::clamp(Settings_Instance()->m_nvencSlices, 1u, 8u))
     , m_codec(Settings_Instance()->m_codec)
     , m_refreshRate(Settings_Instance()->m_refreshRate)
     , m_bitrateInMBits(30) {
@@ -105,6 +107,17 @@ void VideoEncoderNVENC::Initialize() {
         NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
         initializeParams.encodeConfig = &encodeConfig;
 
+        const GUID codecGuid = m_codec == ALVR_CODEC_HEVC ? NV_ENC_CODEC_HEVC_GUID
+            : m_codec == ALVR_CODEC_AV1                   ? NV_ENC_CODEC_AV1_GUID
+                                                          : NV_ENC_CODEC_H264_GUID;
+        const bool allowSubFrame = m_sliceCount > 1
+            && (m_codec == ALVR_CODEC_H264 || m_codec == ALVR_CODEC_HEVC)
+            && (Settings_Instance()->m_nvencPFrameStrategy == -1
+                || Settings_Instance()->m_nvencPFrameStrategy == 1);
+        m_subFrameWrite = allowSubFrame
+            && m_NvNecoder->GetCapabilityValue(codecGuid, NV_ENC_CAPS_SUPPORT_SUBFRAME_READBACK)
+                == 1;
+
         FillEncodeConfig(
             initializeParams,
             m_refreshRate,
@@ -167,6 +180,12 @@ void VideoEncoderNVENC::Initialize() {
 
     if (!m_separateDevice) {
         initEncoder(m_pD3DRender->GetDevice(), false);
+    }
+
+    if (m_subFrameWrite) {
+        Info("NVENC sub-frame streaming enabled (%u slices).\n", m_sliceCount);
+    } else if (m_sliceCount > 1) {
+        Info("NVENC multi-slice enabled (%u slices, whole-frame readback).\n", m_sliceCount);
     }
 
     Debug("CNvEncoder is successfully initialized.\n");
@@ -314,6 +333,82 @@ void VideoEncoderNVENC::Transmit(
         picParams.qpDeltaMap = m_qpDeltaMap.data();
         picParams.qpDeltaMapSize = static_cast<uint32_t>(m_qpDeltaMap.size());
     }
+    if (m_subFrameWrite) {
+        bool headersParsed = false;
+        uint8_t nextSliceIdx = 0;
+        std::vector<unsigned char> headerAccum;
+        m_NvNecoder->EncodeFrameSubFrame(
+            &picParams,
+            lock,
+            input,
+            [&](const uint8_t* data, uint32_t size, bool isFinal) {
+                if (fpOut && data && size > 0) {
+                    fpOut.write(reinterpret_cast<const char*>(data), size);
+                }
+                auto* ptr = const_cast<unsigned char*>(data);
+                int len = static_cast<int>(size);
+                if (!headersParsed) {
+                    if (!headerAccum.empty()) {
+                        // NVENC can emit SPS+PPS alone as a tiny leading chunk before Slice 0.
+                        // Once Slice 0 arrives, emit the accumulated config NALs and forward Slice 0
+                        // directly without copying the slice payload.
+                        const bool nextStartsWithNal = ptr && len >= 4
+                            && ((ptr[0] == 0 && ptr[1] == 0 && ptr[2] == 1)
+                                || (ptr[0] == 0 && ptr[1] == 0 && ptr[2] == 0 && ptr[3] == 1));
+                        if (nextStartsWithNal
+                            && HasCompleteConfigHeaders(
+                                m_codec, headerAccum.data(), static_cast<int>(headerAccum.size())
+                            )) {
+                            SetVideoConfigNals(
+                                headerAccum.data(), static_cast<int>(headerAccum.size()), m_codec
+                            );
+                            headerAccum.clear();
+                            headersParsed = true;
+                        } else {
+                            if (ptr && len > 0) {
+                                headerAccum.insert(headerAccum.end(), ptr, ptr + len);
+                            }
+                            unsigned char* accPtr = headerAccum.data();
+                            int accLen = static_cast<int>(headerAccum.size());
+                            if (ExtractVideoConfigNals(m_codec, accPtr, accLen) || isFinal) {
+                                headersParsed = true;
+                                if (accLen > 0 || (isFinal && nextSliceIdx > 0)) {
+                                    VideoSendSlice(
+                                        targetTimestampNs,
+                                        accPtr,
+                                        accLen,
+                                        insertIDR,
+                                        nextSliceIdx++,
+                                        isFinal
+                                    );
+                                }
+                                headerAccum.clear();
+                            }
+                            return;
+                        }
+                    } else if (ptr && len >= 4 && StartsWithConfigHeader(m_codec, ptr, len)) {
+                        if (ExtractVideoConfigNals(m_codec, ptr, len)) {
+                            headersParsed = true;
+                        } else if (!isFinal) {
+                            headerAccum.assign(ptr, ptr + len);
+                            return;
+                        } else {
+                            headersParsed = true;
+                        }
+                    } else {
+                        headersParsed = true;
+                    }
+                }
+                if (len > 0 || (isFinal && nextSliceIdx > 0)) {
+                    VideoSendSlice(
+                        targetTimestampNs, ptr, len, insertIDR, nextSliceIdx++, isFinal
+                    );
+                }
+            }
+        );
+        return;
+    }
+
     m_NvNecoder->EncodeFrame(vPacket, &picParams, lock, input);
 
     for (std::vector<uint8_t>& packet : vPacket) {
@@ -455,6 +550,10 @@ void VideoEncoderNVENC::FillEncodeConfig(
 
         config.maxNumRefFrames = maxNumRefFrames;
         config.idrPeriod = gopLength;
+        if (m_sliceCount > 1) {
+            config.sliceMode = 3;
+            config.sliceModeData = m_sliceCount;
+        }
 
         if (Settings_Instance()->m_fillerData) {
             config.enableFillerDataInsertion = Settings_Instance()->m_rateControlMode == ALVR_CBR;
@@ -490,6 +589,10 @@ void VideoEncoderNVENC::FillEncodeConfig(
 
         config.maxNumRefFramesInDPB = maxNumRefFrames;
         config.idrPeriod = gopLength;
+        if (m_sliceCount > 1) {
+            config.sliceMode = 3;
+            config.sliceModeData = m_sliceCount;
+        }
 
         if (Settings_Instance()->m_use10bitEncoder) {
             encodeConfig.encodeCodecConfig.hevcConfig.pixelBitDepthMinus8 = 2;
@@ -559,6 +662,12 @@ void VideoEncoderNVENC::FillEncodeConfig(
 
     if (Settings_Instance()->m_nvencPFrameStrategy != -1) {
         encodeConfig.frameIntervalP = Settings_Instance()->m_nvencPFrameStrategy;
+    }
+
+    if (m_subFrameWrite) {
+        initializeParams.enableEncodeAsync = 0;
+        initializeParams.reportSliceOffsets = 1;
+        initializeParams.enableSubFrameWrite = 1;
     }
 
     switch (Settings_Instance()->m_rateControlMode) {

@@ -294,6 +294,7 @@ pub fn compute_restart_settings_hash(
     (nvenc.multi_pass as u32).hash(&mut h);
     (nvenc.adaptive_quantization_mode as u32).hash(&mut h);
     nvenc.center_quality_bias.hash(&mut h);
+    nvenc.slices.hash(&mut h);
     nvenc.low_delay_key_frame_scale.hash(&mut h);
     nvenc.refresh_rate.hash(&mut h);
     nvenc.enable_intra_refresh.hash(&mut h);
@@ -953,15 +954,43 @@ fn connection_pipeline(
 
     // ---------- VIDEO STREAM ----------
 
+    #[cfg(windows)]
+    fn elevate_current_thread_priority() {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+
+    let video_slices = initial_settings
+        .video
+        .encoder_config
+        .nvenc
+        .slices
+        .clamp(1, 8) as usize;
+    let video_channel_capacity = initial_settings
+        .connection
+        .max_queued_server_video_frames
+        .max(1)
+        .saturating_mul(video_slices);
     let (video_channel_sender, video_channel_receiver) =
-        std::sync::mpsc::sync_channel(initial_settings.connection.max_queued_server_video_frames);
+        std::sync::mpsc::sync_channel(video_channel_capacity);
     *ctx.video_channel_sender.lock() = Some(video_channel_sender);
+    *ctx.pending_video_frame.lock() = (Duration::ZERO, 0);
+    ctx.video_payload_pool.lock().clear();
     let video_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let client_hostname = client_hostname.clone();
 
         let mut video_sender = socket.request_stream(VIDEO, preferred_transports.video);
         move || {
+            #[cfg(windows)]
+            elevate_current_thread_priority();
+
             while is_streaming(&client_hostname) {
                 let VideoPacket {
                     mut header,
@@ -980,6 +1009,11 @@ fn connection_pipeline(
                 video_sender
                     .send_header_with_payload(&header, &payload)
                     .ok();
+
+                let mut pool = ctx.video_payload_pool.lock();
+                if pool.len() < 16 {
+                    pool.push(payload);
+                }
             }
         }
     });
@@ -1158,6 +1192,9 @@ fn connection_pipeline(
         let tracking_receiver =
             socket.subscribe_to_stream(TRACKING, preferred_transports.tracking, MAX_UNREAD_PACKETS);
         move || {
+            #[cfg(windows)]
+            elevate_current_thread_priority();
+
             tracking::tracking_loop(&ctx, initial_settings, tracking_receiver, || {
                 is_streaming(&client_hostname)
             });

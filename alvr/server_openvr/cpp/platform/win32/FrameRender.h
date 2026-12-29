@@ -55,7 +55,9 @@ public:
         uint64_t targetTimestampNs,
         const std::string& message,
         const std::string& debugText,
-        FfiFoveatedEncodingParams* deferred = nullptr
+        FfiFoveatedEncodingParams* deferred = nullptr,
+        ID3D11ShaderResourceView* pSrvs[][2] = nullptr,
+        bool deferFlush = false
     );
     void GetEncodingResolution(uint32_t* width, uint32_t* height);
 

@@ -156,11 +156,13 @@ bool CEncoder::CopyToStaging(
     uint64_t presentationTime,
     uint64_t targetTimestampNs,
     const std::string& message,
-    const std::string& debugText
+    const std::string& debugText,
+    ID3D11ShaderResourceView* pSrvs[][2]
 ) {
     m_presentationTime = presentationTime;
     m_targetTimestampNs = targetTimestampNs;
     auto* shared = m_frames->SharedContext();
+    const bool usePlainRing = !shared && m_frames->HasPlainRing();
     ContextLock lock(shared);
     FfiFoveatedEncodingParams params = { };
     m_FrameRender->Startup();
@@ -174,10 +176,14 @@ bool CEncoder::CopyToStaging(
         targetTimestampNs,
         message,
         debugText,
-        shared ? &params : nullptr
+        shared ? &params : nullptr,
+        pSrvs,
+        usePlainRing
     );
     if (shared) {
         m_frames->Capture(layerCount ? poses[0] : vr::HmdMatrix34_t { }, params);
+    } else if (usePlainRing) {
+        m_frames->CapturePlain(m_FrameRender->GetFoveationParams());
     }
     return true;
 }

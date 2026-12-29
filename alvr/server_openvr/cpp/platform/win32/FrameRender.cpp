@@ -478,7 +478,9 @@ bool FrameRender::RenderFrame(
     uint64_t targetTimestampNs,
     const std::string& message,
     const std::string& debugText,
-    FfiFoveatedEncodingParams* deferred
+    FfiFoveatedEncodingParams* deferred,
+    ID3D11ShaderResourceView* pSrvs[][2],
+    bool deferFlush
 ) {
     // Set render target
     m_pD3DRender->GetContext()->OMSetRenderTargets(1, m_pRenderTargetView.GetAddressOf(), NULL);
@@ -550,27 +552,34 @@ bool FrameRender::RenderFrame(
         D3D11_TEXTURE2D_DESC srcDesc;
         textures[0]->GetDesc(&srcDesc);
 
-        D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
-        SRVDesc.Format = srcDesc.Format;
-        SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        SRVDesc.Texture2D.MostDetailedMip = 0;
-        SRVDesc.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> ownedSrv[2];
+        ID3D11ShaderResourceView* shaderResourceView[2] = { nullptr, nullptr };
+        if (i != recenterLayer && pSrvs && pSrvs[i][0] && pSrvs[i][1]) {
+            shaderResourceView[0] = pSrvs[i][0];
+            shaderResourceView[1] = pSrvs[i][1];
+        } else {
+            D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
+            SRVDesc.Format = srcDesc.Format;
+            SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            SRVDesc.Texture2D.MostDetailedMip = 0;
+            SRVDesc.Texture2D.MipLevels = 1;
 
-        ComPtr<ID3D11ShaderResourceView> pShaderResourceView[2];
-
-        HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-            textures[0], &SRVDesc, pShaderResourceView[0].ReleaseAndGetAddressOf()
-        );
-        if (FAILED(hr)) {
-            Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
-            return false;
-        }
-        hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-            textures[1], &SRVDesc, pShaderResourceView[1].ReleaseAndGetAddressOf()
-        );
-        if (FAILED(hr)) {
-            Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
-            return false;
+            HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+                textures[0], &SRVDesc, ownedSrv[0].ReleaseAndGetAddressOf()
+            );
+            if (FAILED(hr)) {
+                Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+                return false;
+            }
+            hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+                textures[1], &SRVDesc, ownedSrv[1].ReleaseAndGetAddressOf()
+            );
+            if (FAILED(hr)) {
+                Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+                return false;
+            }
+            shaderResourceView[0] = ownedSrv[0].Get();
+            shaderResourceView[1] = ownedSrv[1].Get();
         }
 
         if (i == 0) {
@@ -581,9 +590,9 @@ bool FrameRender::RenderFrame(
 
         uint32_t inputColorAdjust = 0;
         if (Settings_Instance()->m_enableHdr) {
-            if (SRVDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                || SRVDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                || SRVDesc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+            if (srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                || srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                || srcDesc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
                 inputColorAdjust = 1; // do sRGB manually
             }
             if (Settings_Instance()->m_forceHdrSrgbCorrection) {
@@ -593,9 +602,9 @@ bool FrameRender::RenderFrame(
                 inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
             }
         } else {
-            if (SRVDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                && SRVDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                && SRVDesc.Format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+            if (srcDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                && srcDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                && srcDesc.Format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
                 inputColorAdjust = 2; // undo sRGB?
 
                 if (Settings_Instance()->m_forceHdrSrgbCorrection) {
@@ -716,7 +725,7 @@ bool FrameRender::RenderFrame(
         };
 
         D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
-        hr = m_pD3DRender->GetContext()->Map(
+        HRESULT hr = m_pD3DRender->GetContext()->Map(
             m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped
         );
         if (FAILED(hr)) {
@@ -753,8 +762,6 @@ bool FrameRender::RenderFrame(
         m_pD3DRender->GetContext()->VSSetShader(m_pVertexShader.Get(), nullptr, 0);
         m_pD3DRender->GetContext()->PSSetShader(m_pPixelShader.Get(), nullptr, 0);
 
-        ID3D11ShaderResourceView* shaderResourceView[2]
-            = { pShaderResourceView[0].Get(), pShaderResourceView[1].Get() };
         m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, shaderResourceView);
 
         m_pD3DRender->GetContext()->PSSetSamplers(0, 1, m_pSamplerLinear.GetAddressOf());
@@ -799,7 +806,9 @@ bool FrameRender::RenderFrame(
         m_yuvPipeline->Render();
     }
 
-    m_pD3DRender->GetContext()->Flush();
+    if (!deferFlush) {
+        m_pD3DRender->GetContext()->Flush();
+    }
 
     return true;
 }

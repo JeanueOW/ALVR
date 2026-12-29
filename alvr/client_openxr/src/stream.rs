@@ -20,11 +20,12 @@ use alvr_graphics::{
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
-    MediacodecProperty, PassthroughMode, UpscalingConfig,
+    MediacodecPropType, MediacodecProperty, PassthroughMode, UpscalingConfig,
 };
 use alvr_system_info::Platform;
 use openxr as xr;
 use std::{
+    ffi::c_void,
     ptr,
     rc::Rc,
     sync::Arc,
@@ -109,6 +110,7 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+    removed_buffers: Vec<*mut c_void>,
     use_custom_reprojection: bool,
 }
 
@@ -258,6 +260,7 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoder: None,
+            removed_buffers: Vec::new(),
         };
 
         this.update_reference_space();
@@ -317,12 +320,25 @@ impl StreamContext {
     }
 
     pub fn maybe_initialize_decoder(&mut self, codec: CodecType, config_nal: Vec<u8>) {
+        let mut options = self.config.decoder_options.clone();
+        if use_display_clock(self.core_context.platform())
+            && !options.iter().any(|(key, _)| key == "low-latency")
+        {
+            options.push((
+                "low-latency".into(),
+                MediacodecProperty {
+                    ty: MediacodecPropType::Int32,
+                    value: "1".into(),
+                },
+            ));
+        }
+
         let new_config = VideoDecoderConfig {
             codec,
             force_software_decoder: self.config.force_software_decoder,
             max_buffering_frames: self.config.max_buffering_frames,
             buffering_history_weight: self.config.buffering_history_weight,
-            options: self.config.decoder_options.clone(),
+            options,
             config_buffer: config_nal,
         };
 
@@ -333,6 +349,7 @@ impl StreamContext {
         };
 
         if let Some(config) = maybe_config {
+            self.renderer.invalidate_hardware_buffers();
             let (mut sink, source) = video_decoder::create_decoder(config.clone(), {
                 let ctx = Arc::clone(&self.core_context);
                 move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
@@ -378,6 +395,10 @@ impl StreamContext {
             frame_interval.mul_f32(0.8)
         };
         let frame = self.decoder.as_mut().and_then(|(_, source)| {
+            source.drain_removed_buffers(&mut self.removed_buffers);
+            if !self.removed_buffers.is_empty() {
+                self.renderer.evict_hardware_buffers(&self.removed_buffers);
+            }
             source.get_frame_for_display(vsync_time, frame_interval, timeout)
         });
         let mut timestamp = vsync_time;
@@ -670,7 +691,8 @@ fn stream_input_loop(
             core_ctx.send_buttons(button_entries);
         }
 
-        deadline += frame_interval / 3;
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        deadline = (deadline + frame_interval / 3).max(now);
+        thread::sleep(deadline.saturating_duration_since(now));
     }
 }

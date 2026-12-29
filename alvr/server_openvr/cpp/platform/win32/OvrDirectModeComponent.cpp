@@ -73,6 +73,19 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
             break;
         }
 
+        if ((SharedTextureDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+            srvDesc.Format = SharedTextureDesc.Format;
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MostDetailedMip = 0;
+            srvDesc.Texture2D.MipLevels = 1;
+            m_pD3DRender->GetDevice()->CreateShaderResourceView(
+                processResource->textures[i].Get(),
+                &srvDesc,
+                processResource->srvs[i].ReleaseAndGetAddressOf()
+            );
+        }
+
         IDXGIResource* pResource;
         hr = processResource->textures[i]->QueryInterface(
             __uuidof(IDXGIResource), (void**)&pResource
@@ -304,7 +317,9 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     uint64_t presentationTime = GetTimestampUs();
 
     ID3D11Texture2D* pTexture[MAX_LAYERS][2];
+    ID3D11ShaderResourceView* pSrvs[MAX_LAYERS][2] = {};
     ComPtr<ID3D11Texture2D> Texture[MAX_LAYERS][2];
+    ComPtr<ID3D11ShaderResourceView> Srv[MAX_LAYERS][2];
     vr::VRTextureBounds_t bounds[MAX_LAYERS][2];
     vr::HmdMatrix34_t poses[MAX_LAYERS];
 
@@ -323,8 +338,7 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             );
         } else {
             Texture[i][0] = it->second.first->textures[it->second.second];
-            D3D11_TEXTURE2D_DESC desc;
-            Texture[i][0]->GetDesc(&desc);
+            Srv[i][0] = it->second.first->srvs[it->second.second];
 
             // Find right eye texture.
             HANDLE rightEyeTexture = (HANDLE)m_submitLayers[i][1].hTexture;
@@ -339,25 +353,25 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
                     rightEyeTexture
                 );
                 Texture[i][0].Reset();
+                Srv[i][0].Reset();
             } else {
                 Texture[i][1] = it->second.first->textures[it->second.second];
+                Srv[i][1] = it->second.first->srvs[it->second.second];
             }
         }
 
         pTexture[i][0] = Texture[i][0].Get();
         pTexture[i][1] = Texture[i][1].Get();
+        pSrvs[i][0] = Srv[i][0].Get();
+        pSrvs[i][1] = Srv[i][1].Get();
         bounds[i][0] = m_submitLayers[i][0].bounds;
         bounds[i][1] = m_submitLayers[i][1].bounds;
         poses[i] = m_submitLayers[i][0].mHmdPose;
     }
 
-    // This can go away, but is useful to see it as a separate packet on the gpu in traces.
-    m_pD3DRender->GetContext()->Flush();
-
     if (m_pEncoder) {
-        // Wait for the encoder to be ready.  This is important because the encoder thread
-        // blocks on transmit which uses our shared d3d context (which is not thread safe).
-        // Frame generation guards the context and keeps its own copies of the image instead.
+        // Wait for an encoder input slot (non-blocking in normal 2-slot plain mode, full drain
+        // when using fallback shared context or switching modes).
         if (!m_pEncoder->Frames().SharedContext()) {
             m_pEncoder->WaitForEncode();
         }
@@ -376,9 +390,8 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             presentationTime,
             submitFrameIndex,
             "",
-            debugText
+            debugText,
+            pSrvs
         );
-
-        m_pD3DRender->GetContext()->Flush();
     }
 }

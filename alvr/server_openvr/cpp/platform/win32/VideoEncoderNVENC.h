@@ -23,6 +23,7 @@ public:
     unsigned int GetCenterQualityBias() const { return m_centerQualityBias; }
 
     ComPtr<ID3D11Texture2D> CreateInput() override;
+    bool HasSeparateDevice() const override { return m_separateDevice; }
     void Transmit(
         ID3D11Texture2D* pTexture,
         uint64_t presentationTime,
@@ -57,6 +58,8 @@ private:
 
     std::shared_ptr<FrameRender> m_frameRender;
     unsigned int m_centerQualityBias;
+    unsigned int m_sliceCount;
+    bool m_subFrameWrite = false;
     float m_lastCenterShifts[2][2] = { };
     std::vector<int8_t> m_qpDeltaMap;
 

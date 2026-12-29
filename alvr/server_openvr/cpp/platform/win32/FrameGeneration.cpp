@@ -656,6 +656,13 @@ struct FrameGeneration::Impl {
     std::shared_ptr<Generator> active;
     Image* current = nullptr;
     std::vector<std::shared_ptr<ID3D11Texture2D>> inputs; // One is free while no job uses it.
+    ComPtr<ID3D11DeviceContext4> plainContext4;
+    ComPtr<ID3D11Fence> plainFence;
+    uint64_t plainImageCount = 0;
+    bool plainRingReady = false;
+    std::shared_ptr<ID3D11Texture2D> pendingPlainInput;
+    uint64_t pendingPlainFence = 0;
+    FfiFoveatedEncodingParams pendingPlainParams { };
     bool keyDown = false;
     uint64_t lastOutput = 0;
     double lastReport = 0;
@@ -1132,6 +1139,13 @@ struct FrameGeneration::Impl {
             begin = lsfg::now();
             ReportPresent(job.timestamp, 0, uint64_t((begin - job.arrival) * 1e6));
             ReportComposed(job.timestamp, 0);
+        } else if (job.input) {
+            if (!WaitFence(plainFence.Get(), job.image, stop.value))
+                return;
+            if (stopping)
+                return;
+            texture = job.input.get();
+            frames->SetFoveationParams(job.params);
         }
         if (texture)
             encoder->Transmit(
@@ -1158,6 +1172,29 @@ FrameGeneration::FrameGeneration(
     m->encoder = std::move(encoder);
     for (auto& proj : m->views.proj)
         proj = { -1, -1, 1, 1 };
+    if (m->encoder && m->encoder->HasSeparateDevice() && m->render) {
+        ComPtr<ID3D11Device5> device5;
+        if (SUCCEEDED(m->render->GetDevice()->QueryInterface(IID_PPV_ARGS(&device5)))
+            && SUCCEEDED(
+                m->render->GetContext()->QueryInterface(IID_PPV_ARGS(&m->plainContext4))
+            )
+            && SUCCEEDED(
+                device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&m->plainFence))
+            )) {
+            bool ok = true;
+            for (int i = 0; i < 2; ++i) {
+                auto tex = m->encoder->CreateInput();
+                if (!tex) {
+                    ok = false;
+                    break;
+                }
+                m->inputs.emplace_back(
+                    tex.Detach(), [](ID3D11Texture2D* input) { input->Release(); }
+                );
+            }
+            m->plainRingReady = ok && m->inputs.size() >= 2;
+        }
+    }
 }
 
 FrameGeneration::~FrameGeneration() = default;
@@ -1170,7 +1207,11 @@ void FrameGeneration::Shutdown() {
     m->Deactivate();
     m->timing = { };
     m->jobs.clear();
+    m->pendingPlainInput.reset();
     m->inputs.clear();
+    m->plainFence.Reset();
+    m->plainContext4.Reset();
+    m->plainRingReady = false;
     m->current = nullptr;
     m->encoder.reset();
     m->frames.reset();
@@ -1205,6 +1246,7 @@ FrameGeneration::Mode FrameGeneration::Begin(double arrival, uint64_t timestamp)
     if (m->stopping)
         return Mode::Skip;
     m->current = nullptr;
+    m->pendingPlainInput.reset();
     m->Configure(GetFrameGenerationConfig());
     if (m->stopping)
         return Mode::Skip;
@@ -1257,17 +1299,53 @@ ID3D11Multithread* FrameGeneration::SharedContext() const {
     return m->current ? m->active->shared.Get() : nullptr;
 }
 
+bool FrameGeneration::HasPlainRing() const { return m->plainRingReady; }
+
 void FrameGeneration::Capture(const Matrix& pose, const FfiFoveatedEncodingParams& params) {
     m->current->pose = pose;
     m->current->params = params;
     m->render->GetContext()->CopyResource(m->current->texture.Get(), m->frames->GetRgbTexture());
 }
 
+void FrameGeneration::CapturePlain(const FfiFoveatedEncodingParams& params) {
+    m->pendingPlainInput.reset();
+    if (!m->plainRingReady)
+        return;
+    const size_t limit = std::min<size_t>(2, m->inputs.size());
+    std::shared_ptr<ID3D11Texture2D> slot;
+    for (size_t i = 0; i < limit; ++i) {
+        if (m->inputs[i].use_count() == 1) {
+            slot = m->inputs[i];
+            break;
+        }
+    }
+    if (!slot)
+        return;
+    auto staging = m->frames->GetTexture();
+    if (!staging)
+        return;
+    m->plainContext4->CopyResource(slot.get(), staging.Get());
+    const uint64_t fenceValue = ++m->plainImageCount;
+    if (FAILED(m->plainContext4->Signal(m->plainFence.Get(), fenceValue))) {
+        m->plainContext4->Flush();
+        return;
+    }
+    m->plainContext4->Flush();
+    m->pendingPlainInput = std::move(slot);
+    m->pendingPlainFence = fenceValue;
+    m->pendingPlainParams = params;
+}
+
 void FrameGeneration::Submit(uint64_t presentationTime, uint64_t timestamp) {
     if (m->stopping)
         return;
     if (!m->current) {
-        const Job job { presentationTime, timestamp };
+        Job job { .presentation = presentationTime, .timestamp = timestamp };
+        if (m->pendingPlainInput) {
+            job.input = std::move(m->pendingPlainInput);
+            job.params = m->pendingPlainParams;
+            job.image = m->pendingPlainFence;
+        }
         m->Enqueue({ &job, 1 });
         return;
     }
@@ -1283,6 +1361,19 @@ void FrameGeneration::Submit(uint64_t presentationTime, uint64_t timestamp) {
 
 void FrameGeneration::WaitForEncode() {
     std::unique_lock lock(m->mutex);
+    if (m->plainRingReady && !m->active && !m->draining && !m->worker.valid()) {
+        const size_t limit = std::min<size_t>(2, m->inputs.size());
+        m->changed.wait(lock, [&] {
+            if (m->stopping)
+                return true;
+            for (size_t i = 0; i < limit; ++i) {
+                if (m->inputs[i].use_count() == 1)
+                    return true;
+            }
+            return false;
+        });
+        return;
+    }
     m->changed.wait(lock, [&] { return m->stopping || (m->jobs.empty() && !m->busy); });
 }
 
@@ -1310,7 +1401,7 @@ double FrameGeneration::Throttle() {
     if (config.gpuQueuedFrames >= 0 && g.frameCount > uint64_t(config.gpuQueuedFrames)) {
         WaitFence(g.frameFence.Get(), g.frameCount - config.gpuQueuedFrames, m->stop.value, 100);
     }
-    return g.cadence.slot() ? g.cadence.next(lsfg::now(), m->repeated) : 0;
+    return g.cadence.slot() ? g.cadence.next(lsfg::now(), m->repeated, GetPhaseNudgeMs()) : 0;
 }
 
 void FrameGeneration::Run(IDRScheduler& scheduler) {
@@ -1326,8 +1417,10 @@ void FrameGeneration::Run(IDRScheduler& scheduler) {
         m->changed.notify_all();
         lock.unlock();
         m->Encode(job, scheduler);
+        const bool wasGenerated = job.generator != nullptr;
+        job = { }; // Release input texture ref before waking WaitForEncode().
         lock.lock();
-        if (job.generator)
+        if (wasGenerated)
             ++m->outputCount;
         m->busy = false;
         m->changed.notify_all();

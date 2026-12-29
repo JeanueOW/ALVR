@@ -12,6 +12,7 @@
 #pragma once
 
 #include <vector>
+#include <functional>
 #include "alvr_server/nvEncodeAPI.h"
 #include <stdint.h>
 #include <mutex>
@@ -136,6 +137,13 @@ public:
     *  GetNextInputFrame() function, or to the added input buffer nInput.
     */
     virtual void EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_PIC_PARAMS *pPicParams, ContextLock &lock, int nInput = -1);
+
+    virtual void EncodeFrameSubFrame(
+        NV_ENC_PIC_PARAMS *pPicParams,
+        ContextLock &lock,
+        int nInput,
+        const std::function<void(const uint8_t*, uint32_t, bool)> &onChunk
+    );
 
     /**
     *  @brief  This function to flush the encoder queue.
@@ -458,4 +466,8 @@ private:
     uint32_t m_nMaxEncodeWidth = 0;
     uint32_t m_nMaxEncodeHeight = 0;
     void* m_hModule = nullptr;
+    std::vector<uint32_t> m_sliceOffsets;
+#if defined(_WIN32)
+    HANDLE m_subFrameTimer = nullptr;
+#endif
 };

@@ -59,6 +59,7 @@ private:
     // Resource for each process
     struct ProcessResource {
         ComPtr<ID3D11Texture2D> textures[3];
+        ComPtr<ID3D11ShaderResourceView> srvs[3];
         HANDLE sharedHandles[3];
         uint32_t pid;
     };

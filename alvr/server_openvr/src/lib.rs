@@ -195,6 +195,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_amdBitrateCorruptionFix: video.bitrate.image_corruption_fix,
         m_nvencQualityPreset: nvenc.quality_preset as u32,
         m_nvencCenterQualityBias: nvenc.center_quality_bias,
+        m_nvencSlices: nvenc.slices,
         m_rateControlMode: video.encoder_config.rate_control_mode as u32,
         m_fillerData: video.encoder_config.filler_data,
         m_entropyCoding: video.encoder_config.entropy_coding as u32,
@@ -625,15 +626,26 @@ extern "C" fn report_encoder_foveation_centers(
     }
 }
 
-#[unsafe(export_name = "VideoSend")]
-extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr: bool) {
+fn send_video_slice_impl(
+    timestamp_ns: u64,
+    buffer_ptr: *mut u8,
+    len: i32,
+    is_idr: bool,
+    slice_index: u8,
+    is_last_slice: bool,
+) {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let timestamp = Duration::from_nanos(timestamp_ns);
-        let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
+        let buffer = if len > 0 && !buffer_ptr.is_null() {
+            unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
+        } else {
+            &[]
+        };
 
         let Some(head_pose) = HEAD_POSE_QUEUE
             .lock()
             .iter()
+            .rev()
             .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))
         else {
             // We can't submit the frame without its pose
@@ -663,14 +675,40 @@ extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_id
                     (*frame_timestamp == timestamp).then_some(*centers)
                 });
 
-        context.send_video_nal(
+        context.send_video_slice(
             timestamp,
             global_view_params,
             foveation_center_shifts,
             is_idr,
-            buffer.to_vec(),
+            slice_index,
+            is_last_slice,
+            buffer,
         );
     }
+}
+
+#[unsafe(export_name = "VideoSend")]
+extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr: bool) {
+    send_video_slice_impl(timestamp_ns, buffer_ptr, len, is_idr, 0, true);
+}
+
+#[unsafe(export_name = "VideoSendSlice")]
+extern "C" fn send_video_slice(
+    timestamp_ns: u64,
+    buffer_ptr: *mut u8,
+    len: i32,
+    is_idr: bool,
+    slice_index: u8,
+    is_last_slice: bool,
+) {
+    send_video_slice_impl(
+        timestamp_ns,
+        buffer_ptr,
+        len,
+        is_idr,
+        slice_index,
+        is_last_slice,
+    );
 }
 
 #[unsafe(export_name = "GetDynamicEncoderParams")]
@@ -709,6 +747,78 @@ extern "C" fn report_present(timestamp_ns: u64, offset_ns: u64, hold_ns: u64) {
     }
 }
 
+#[cfg(windows)]
+fn sleep_high_res(duration: Duration) {
+    struct HighResTimer(*mut c_void);
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe extern "system" {
+                    fn CloseHandle(h_object: *mut c_void) -> i32;
+                }
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: HighResTimer = {
+            unsafe extern "system" {
+                fn CreateWaitableTimerExW(
+                    lp_timer_attributes: *mut c_void,
+                    lp_timer_name: *const u16,
+                    dw_flags: u32,
+                    dw_desired_access: u32,
+                ) -> *mut c_void;
+            }
+            const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+            const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+            HighResTimer(unsafe {
+                CreateWaitableTimerExW(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            })
+        };
+    }
+
+    let waited = TIMER.with(|timer| {
+        if timer.0.is_null() {
+            return false;
+        }
+        unsafe extern "system" {
+            fn SetWaitableTimer(
+                h_timer: *mut c_void,
+                lp_due_time: *const i64,
+                l_period: i32,
+                pfn_completion_routine: *mut c_void,
+                lp_arg_to_completion_routine: *mut c_void,
+                f_resume: i32,
+            ) -> i32;
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        }
+        let ticks = i64::try_from((duration.as_nanos() / 100).max(1)).unwrap_or(i64::MAX);
+        let due_time = -ticks;
+        unsafe {
+            if SetWaitableTimer(timer.0, &due_time, 0, ptr::null_mut(), ptr::null_mut(), 0) != 0 {
+                WaitForSingleObject(timer.0, 1000);
+                true
+            } else {
+                false
+            }
+        }
+    });
+
+    if !waited {
+        thread::sleep(duration);
+    }
+}
+
 #[unsafe(export_name = "WaitForFramePacing")]
 extern "C" fn wait_for_frame_pacing() {
     // Default 120Hz-ish wait if StatisticsManager isn't up.
@@ -726,6 +836,9 @@ extern "C" fn wait_for_frame_pacing() {
         Some(FramePacing::WaitUntil(deadline)) => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
+                #[cfg(windows)]
+                sleep_high_res(remaining);
+                #[cfg(not(windows))]
                 thread::sleep(remaining);
             }
         }
@@ -733,6 +846,14 @@ extern "C" fn wait_for_frame_pacing() {
         // Fall back to sleeping until statistics are available to avoid a busy loop.
         None => thread::sleep(PRE_HEADSET_STATS_WAIT_INTERVAL),
     }
+}
+
+#[unsafe(export_name = "GetPhaseNudgeMs")]
+extern "C" fn get_phase_nudge_ms() -> f64 {
+    SERVER_CORE_CONTEXT
+        .read()
+        .as_ref()
+        .map_or(0.0, ServerCoreContext::phase_nudge_ms)
 }
 
 #[unsafe(export_name = "ShutdownRuntime")]

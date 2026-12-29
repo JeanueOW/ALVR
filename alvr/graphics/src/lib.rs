@@ -371,6 +371,68 @@ impl GraphicsContext {
 
     /// # Safety
     /// `buffer` must be a valid AHardwareBuffer.
+    pub unsafe fn create_ahardwarebuffer_image(
+        &self,
+        buffer: *const c_void,
+    ) -> Option<egl::EGLImage> {
+        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
+
+        if buffer.is_null() {
+            return None;
+        }
+
+        let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "get_native_client_buffer");
+        if client_buffer.is_null() {
+            return None;
+        }
+
+        let image = unsafe {
+            (self.create_image)(
+                self.egl_display.as_ptr(),
+                egl::NO_CONTEXT,
+                EGL_NATIVE_BUFFER_ANDROID,
+                client_buffer,
+                ptr::null(),
+            )
+        };
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "create_image");
+        if image.is_null() { None } else { Some(image) }
+    }
+
+    /// # Safety
+    /// `image` must be a valid EGLImage created on this display.
+    pub unsafe fn destroy_egl_image(&self, image: egl::EGLImage) {
+        if !image.is_null() {
+            unsafe { (self.destroy_image)(self.egl_display.as_ptr(), image) };
+            #[cfg(debug_assertions)]
+            check_error(&self.gl_context, "destroy_image");
+        }
+    }
+
+    /// # Safety
+    /// `texture` must be a valid GL texture and `image` must be a valid EGLImage.
+    pub unsafe fn bind_egl_image_to_external_texture(
+        &self,
+        texture: gl::Texture,
+        image: egl::EGLImage,
+    ) {
+        unsafe {
+            self.gl_context
+                .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
+        }
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "bind texture OES");
+
+        unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "image_target_texture_2d");
+    }
+
+    /// # Safety
+    /// `buffer` must be a valid AHardwareBuffer.
     /// `texture` must be a valid GL texture.
     pub unsafe fn render_ahardwarebuffer_using_texture(
         &self,
@@ -378,36 +440,12 @@ impl GraphicsContext {
         texture: gl::Texture,
         render_cb: impl FnOnce(),
     ) {
-        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
-
-        if !buffer.is_null() {
-            let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
-            check_error(&self.gl_context, "get_native_client_buffer");
-
-            let image = unsafe {
-                (self.create_image)(
-                    self.egl_display.as_ptr(),
-                    egl::NO_CONTEXT,
-                    EGL_NATIVE_BUFFER_ANDROID,
-                    client_buffer,
-                    ptr::null(),
-                )
-            };
-            check_error(&self.gl_context, "create_image");
-
-            unsafe {
-                self.gl_context
-                    .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture))
-            };
-            check_error(&self.gl_context, "bind texture OES");
-
-            unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
-            check_error(&self.gl_context, "image_target_texture_2d");
+        if let Some(image) = unsafe { self.create_ahardwarebuffer_image(buffer) } {
+            unsafe { self.bind_egl_image_to_external_texture(texture, image) };
 
             render_cb();
 
-            unsafe { (self.destroy_image)(self.egl_display.as_ptr(), image) };
-            check_error(&self.gl_context, "destroy_image");
+            unsafe { self.destroy_egl_image(image) };
         }
     }
 }

@@ -346,7 +346,7 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
     m_nEncoderBuffer = m_encodeConfig.frameIntervalP + m_encodeConfig.rcParams.lookaheadDepth + m_nExtraOutputDelay;
     m_nOutputDelay = m_nEncoderBuffer - 1;
 
-    if (!m_bOutputInVideoMemory)
+    if (!m_bOutputInVideoMemory && m_initializeParams.enableEncodeAsync)
     {
         m_vpCompletionEvent.resize(m_nEncoderBuffer, nullptr);
     }
@@ -361,6 +361,13 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
             eventParams.completionEvent = m_vpCompletionEvent[i];
             m_nvenc.nvEncRegisterAsyncEvent(m_hEncoder, &eventParams);
         }
+    }
+    if (m_initializeParams.enableSubFrameWrite)
+    {
+        m_sliceOffsets.assign(((m_nWidth + 15) / 16) * ((m_nHeight + 15) / 16), 0);
+        m_subFrameTimer = CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+        );
     }
 #endif
 
@@ -421,6 +428,12 @@ void NvEncoder::DestroyHWEncoder()
         }
     }
     m_vpCompletionEvent.clear();
+    if (m_subFrameTimer)
+    {
+        CloseHandle(m_subFrameTimer);
+        m_subFrameTimer = nullptr;
+    }
+    m_sliceOffsets.clear();
 #endif
 
     if (m_bMotionEstimationOnly)
@@ -513,6 +526,136 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
     }
 }
 
+void NvEncoder::EncodeFrameSubFrame(
+    NV_ENC_PIC_PARAMS *pPicParams,
+    ContextLock &lock,
+    int nInput,
+    const std::function<void(const uint8_t*, uint32_t, bool)> &onChunk
+)
+{
+    if (!IsHWEncoderInitialized())
+    {
+        NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
+    }
+
+    const uint32_t bfrIdx = m_iToSend % m_nEncoderBuffer;
+    MapResources(bfrIdx, nInput < 0 ? static_cast<int>(bfrIdx) : nInput);
+
+    NVENCSTATUS nvStatus = DoEncode(m_vMappedInputBuffers[bfrIdx], m_vBitstreamOutputBuffer[bfrIdx], pPicParams);
+
+    // Never hold the immediate context while polling for sub-frame bitstream output.
+    auto *context = lock.Unlock();
+
+    struct UnmapGuard {
+        NvEncoder *self;
+        ID3D11Multithread *context;
+        uint32_t bfrIdx;
+        ~UnmapGuard() {
+            ContextLock relock(context);
+            if (self->m_vMappedInputBuffers[bfrIdx]) {
+                self->m_nvenc.nvEncUnmapInputResource(self->m_hEncoder, self->m_vMappedInputBuffers[bfrIdx]);
+                self->m_vMappedInputBuffers[bfrIdx] = nullptr;
+            }
+        }
+    } unmapGuard { this, context, bfrIdx };
+
+    if (nvStatus != NV_ENC_SUCCESS)
+    {
+        NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
+    }
+
+    m_iToSend++;
+    m_iGot++;
+
+#if defined(_WIN32)
+    LARGE_INTEGER qf, tStart;
+    QueryPerformanceFrequency(&qf);
+    QueryPerformanceCounter(&tStart);
+    const uint32_t expectedSliceBuf = ((m_nWidth + 15) / 16) * ((m_nHeight + 15) / 16);
+    if (m_sliceOffsets.size() < expectedSliceBuf)
+    {
+        m_sliceOffsets.resize(expectedSliceBuf, 0);
+    }
+
+    uint32_t sentBytes = 0;
+    NV_ENC_OUTPUT_PTR outputBuffer = m_vBitstreamOutputBuffer[bfrIdx];
+    const auto sleepPoll = [&]() {
+        if (m_subFrameTimer)
+        {
+            LARGE_INTEGER due;
+            due.QuadPart = -2500LL; // 250 us high-res wait
+            if (SetWaitableTimer(m_subFrameTimer, &due, 0, nullptr, nullptr, FALSE))
+            {
+                WaitForSingleObject(m_subFrameTimer, 5);
+                return;
+            }
+        }
+        YieldProcessor();
+    };
+
+    while (true)
+    {
+        LARGE_INTEGER tNow;
+        QueryPerformanceCounter(&tNow);
+        const double elapsedMs = (tNow.QuadPart - tStart.QuadPart) * 1000.0 / qf.QuadPart;
+        const bool timedOut = elapsedMs > 250.0;
+
+        NV_ENC_LOCK_BITSTREAM lb = { NV_ENC_LOCK_BITSTREAM_VER };
+        lb.outputBitstream = outputBuffer;
+        lb.doNotWait = timedOut ? 0 : 1;
+        lb.sliceOffsets = m_sliceOffsets.data();
+
+        NVENCSTATUS lockSt = m_nvenc.nvEncLockBitstream(m_hEncoder, &lb);
+        if (lockSt == NV_ENC_ERR_LOCK_BUSY)
+        {
+            sleepPoll();
+            continue;
+        }
+        if (lockSt != NV_ENC_SUCCESS)
+        {
+            NVENC_THROW_ERROR("nvEncLockBitstream failed", lockSt);
+        }
+
+        bool complete = false;
+        {
+            struct UnlockGuard {
+                NvEncoder *self;
+                NV_ENC_OUTPUT_PTR buf;
+                ~UnlockGuard() {
+                    self->m_nvenc.nvEncUnlockBitstream(self->m_hEncoder, buf);
+                }
+            } unlockGuard { this, outputBuffer };
+
+            // NVIDIA drivers can transiently report hwEncodeStatus=0, bitstreamSizeInBytes=0 right
+            // before flipping hwEncodeStatus=2. Track monotonic sentBytes so we never re-emit data.
+            complete = timedOut || lb.hwEncodeStatus == 2;
+            const uint32_t totalBytes = lb.bitstreamSizeInBytes;
+            const uint8_t *pData = static_cast<const uint8_t *>(lb.bitstreamBufferPtr);
+
+            if (pData && totalBytes > sentBytes)
+            {
+                const uint32_t chunkSize = totalBytes - sentBytes;
+                const uint8_t *chunkPtr = pData + sentBytes;
+                sentBytes = totalBytes;
+                onChunk(chunkPtr, chunkSize, complete);
+            }
+            else if (complete && sentBytes > 0)
+            {
+                onChunk(nullptr, 0, true);
+            }
+        }
+
+        if (complete)
+        {
+            break;
+        }
+        sleepPoll();
+    }
+#else
+    (void)onChunk;
+#endif
+}
+
 void NvEncoder::RunMotionEstimation(std::vector<uint8_t> &mvData)
 {
     if (!m_hEncoder)
@@ -574,7 +717,9 @@ NVENCSTATUS NvEncoder::DoEncode(NV_ENC_INPUT_PTR inputBuffer, NV_ENC_OUTPUT_PTR 
     picParams.inputWidth = GetEncodeWidth();
     picParams.inputHeight = GetEncodeHeight();
     picParams.outputBitstream = outputBuffer;
-    picParams.completionEvent = GetCompletionEvent(m_iToSend % m_nEncoderBuffer);
+    picParams.completionEvent = m_initializeParams.enableEncodeAsync
+        ? GetCompletionEvent(m_iToSend % m_nEncoderBuffer)
+        : nullptr;
     NVENCSTATUS nvStatus = m_nvenc.nvEncEncodePicture(m_hEncoder, &picParams);
 
     return nvStatus; 
@@ -584,7 +729,9 @@ void NvEncoder::SendEOS()
 {
     NV_ENC_PIC_PARAMS picParams = { NV_ENC_PIC_PARAMS_VER };
     picParams.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-    picParams.completionEvent = GetCompletionEvent(m_iToSend % m_nEncoderBuffer);
+    picParams.completionEvent = m_initializeParams.enableEncodeAsync
+        ? GetCompletionEvent(m_iToSend % m_nEncoderBuffer)
+        : nullptr;
     NVENC_API_CALL(m_nvenc.nvEncEncodePicture(m_hEncoder, &picParams));
 }
 
@@ -665,6 +812,10 @@ bool NvEncoder::Reconfigure(const NV_ENC_RECONFIGURE_PARAMS *pReconfigureParams)
     m_nHeight = m_initializeParams.encodeHeight;
     m_nMaxEncodeWidth = m_initializeParams.maxEncodeWidth;
     m_nMaxEncodeHeight = m_initializeParams.maxEncodeHeight;
+    if (m_initializeParams.enableSubFrameWrite)
+    {
+        m_sliceOffsets.assign(((m_nWidth + 15) / 16) * ((m_nHeight + 15) / 16), 0);
+    }
 
     return true;
 }

@@ -245,6 +245,8 @@ pub struct VideoPacketHeader {
     /// Centers used to encode this frame, already aligned. Normally absent when FFR is disabled.
     pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
     pub is_idr: bool,
+    pub slice_index: u8,
+    pub is_last_slice: bool,
 }
 
 #[derive(Serialize, Deserialize)]

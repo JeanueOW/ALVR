@@ -8,6 +8,15 @@ use std::{
 
 const FULL_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 const EPS_INTERVAL: Duration = Duration::from_micros(1);
+// Keep Quest's decoded-image wait in a small safety band (1.0–2.0 ms) before xrWaitFrame pickup:
+// low enough to avoid wasting half a refresh in decoder_queue, high enough to absorb Wi-Fi jitter.
+const PHASE_TARGET_DECODER_QUEUE_MS: f32 = 1.5;
+const PHASE_DEADBAND_LOW_MS: f32 = 1.0;
+const PHASE_DEADBAND_HIGH_MS: f32 = 2.0;
+const PHASE_EMA_ALPHA: f32 = 0.15;
+const PHASE_GAIN: f32 = 0.08;
+const PHASE_MAX_DELAY_MS: f64 = 0.20;
+const PHASE_MAX_ADVANCE_MS: f64 = 0.15;
 
 pub struct HistoryFrame {
     target_timestamp: Duration,
@@ -62,6 +71,7 @@ pub struct StatisticsManager {
     last_vsync_time: Instant,
     frame_interval: Duration,
     next_frame_deadline: Option<Instant>,
+    smoothed_decoder_queue_ms: Option<f32>,
     last_throughput_directives: BitrateDirectives,
 }
 
@@ -93,6 +103,7 @@ impl StatisticsManager {
             last_vsync_time: Instant::now(),
             frame_interval: nominal_server_frame_interval,
             next_frame_deadline: None,
+            smoothed_decoder_queue_ms: None,
             last_throughput_directives: BitrateDirectives::default(),
         }
     }
@@ -190,6 +201,22 @@ impl StatisticsManager {
     pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> (Duration, Duration) {
         self.motion_to_photon_latency_average
             .submit_sample(client_stats.total_pipeline_latency);
+
+        // Track steady-state client decoder queue wait to phase-lock PC VSync with headset VSync.
+        let nominal_s = self.frame_interval.as_secs_f32();
+        let actual_s = client_stats.frame_interval.as_secs_f32();
+        if nominal_s > 0.0
+            && !client_stats.video_decode.is_zero()
+            && actual_s > nominal_s * 0.75
+            && actual_s < nominal_s * 1.25
+        {
+            let queue_ms =
+                (client_stats.video_decoder_queue.as_secs_f32() * 1000.0).min(nominal_s * 2000.0);
+            self.smoothed_decoder_queue_ms = Some(match self.smoothed_decoder_queue_ms {
+                Some(prev) => prev + (queue_ms - prev) * PHASE_EMA_ALPHA,
+                None => queue_ms,
+            });
+        }
 
         if let Some(frame) = self
             .history_buffer
@@ -309,6 +336,24 @@ impl StatisticsManager {
         self.steamvr_pipeline_latency
     }
 
+    /// Signed per-frame phase nudge in milliseconds: positive delays PC frame start so decoded
+    /// images arrive closer to Quest's xrWaitFrame pickup; negative advances it to avoid slipping
+    /// past the VSync deadline.
+    pub fn phase_nudge_ms(&self) -> f64 {
+        let Some(queue_ms) = self.smoothed_decoder_queue_ms else {
+            return 0.0;
+        };
+        if queue_ms > PHASE_DEADBAND_HIGH_MS {
+            f64::from((queue_ms - PHASE_TARGET_DECODER_QUEUE_MS) * PHASE_GAIN)
+                .min(PHASE_MAX_DELAY_MS)
+        } else if queue_ms < PHASE_DEADBAND_LOW_MS {
+            -f64::from((PHASE_TARGET_DECODER_QUEUE_MS - queue_ms) * PHASE_GAIN)
+                .min(PHASE_MAX_ADVANCE_MS)
+        } else {
+            0.0
+        }
+    }
+
     pub fn frame_pacing(&mut self, now: Instant, enabled: bool) -> FramePacing {
         if !enabled {
             self.next_frame_deadline = None;
@@ -316,7 +361,16 @@ impl StatisticsManager {
         }
 
         // A late frame starts a new cadence so it can proceed as soon as it is ready.
-        let deadline = self.next_frame_deadline.unwrap_or(now).max(now);
+        let mut deadline = self.next_frame_deadline.unwrap_or(now).max(now);
+        if deadline > now {
+            let nudge_ms = self.phase_nudge_ms();
+            if nudge_ms > 0.0 {
+                deadline += Duration::from_secs_f64(nudge_ms / 1000.0);
+            } else if nudge_ms < 0.0 {
+                let advance = Duration::from_secs_f64((-nudge_ms) / 1000.0);
+                deadline = deadline.checked_sub(advance).unwrap_or(now).max(now);
+            }
+        }
         self.next_frame_deadline = Some(deadline + self.frame_interval);
 
         FramePacing::WaitUntil(deadline)
@@ -394,6 +448,55 @@ mod tests {
         let now = start + interval / 2;
         assert_eq!(stats.frame_pacing(now, false), FramePacing::Disabled);
         assert_eq!(stats.frame_pacing(now, true), FramePacing::WaitUntil(now));
+    }
+
+    #[test]
+    fn phase_lock_nudges_deadline_toward_target_decoder_queue() {
+        let interval = Duration::from_secs_f64(1.0 / 120.0);
+        let mut stats = StatisticsManager::new(8, interval, 0.0);
+        assert_eq!(stats.phase_nudge_ms(), 0.0);
+
+        // Excess decoder queue wait (5.0 ms) -> positive delay nudge (<= 0.20 ms)
+        stats.report_statistics(ClientStatistics {
+            video_decode: Duration::from_millis(4),
+            video_decoder_queue: Duration::from_millis(5),
+            frame_interval: interval,
+            ..Default::default()
+        });
+        let delay_nudge = stats.phase_nudge_ms();
+        assert!(delay_nudge > 0.0 && delay_nudge <= PHASE_MAX_DELAY_MS);
+
+        let start = Instant::now();
+        assert_eq!(
+            stats.frame_pacing(start, true),
+            FramePacing::WaitUntil(start)
+        );
+        let FramePacing::WaitUntil(next_deadline) = stats.frame_pacing(start + interval / 2, true)
+        else {
+            panic!("expected WaitUntil");
+        };
+        assert!(next_deadline > start + interval);
+
+        // Inside deadband (1.5 ms) -> zero nudge
+        let mut deadband_stats = StatisticsManager::new(8, interval, 0.0);
+        deadband_stats.report_statistics(ClientStatistics {
+            video_decode: Duration::from_millis(4),
+            video_decoder_queue: Duration::from_micros(1500),
+            frame_interval: interval,
+            ..Default::default()
+        });
+        assert_eq!(deadband_stats.phase_nudge_ms(), 0.0);
+
+        // Too close to VSync cliff (0.2 ms) -> negative advance nudge (>= -0.15 ms)
+        let mut advance_stats = StatisticsManager::new(8, interval, 0.0);
+        advance_stats.report_statistics(ClientStatistics {
+            video_decode: Duration::from_millis(4),
+            video_decoder_queue: Duration::from_micros(200),
+            frame_interval: interval,
+            ..Default::default()
+        });
+        let adv = advance_stats.phase_nudge_ms();
+        assert!((-PHASE_MAX_ADVANCE_MS..0.0).contains(&adv));
     }
 
     #[test]

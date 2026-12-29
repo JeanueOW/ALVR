@@ -51,6 +51,14 @@ impl VideoDecoderSource {
         None
     }
 
+    /// Drain any `AHardwareBuffer` pointers retired by the decoder since the last call.
+    pub fn drain_removed_buffers(&self, out: &mut Vec<*mut std::ffi::c_void>) {
+        #[cfg(target_os = "android")]
+        self.inner.drain_removed_buffers(out);
+        #[cfg(not(target_os = "android"))]
+        out.clear();
+    }
+
     /// Wait up to `timeout` for a decoded image for an OpenXR display refresh.
     /// The buffer is valid until the next call to either frame getter.
     pub fn get_frame_for_display(

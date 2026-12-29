@@ -56,7 +56,7 @@ impl VideoDecoderSink {
             return Ok(false);
         };
 
-        match decoder.dequeue_input_buffer(Duration::ZERO) {
+        match decoder.dequeue_input_buffer(Duration::from_millis(2)) {
             Ok(DequeuedInputBufferResult::Buffer(mut buffer)) => {
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -97,6 +97,7 @@ pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<ImageQueue>,
+    removed_buffers: Arc<Mutex<Vec<usize>>>,
     config: VideoDecoderConfig,
     selector: FrameSelector,
 }
@@ -104,6 +105,14 @@ pub struct VideoDecoderSource {
 unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
+    pub fn drain_removed_buffers(&self, out: &mut Vec<*mut c_void>) {
+        out.clear();
+        let mut removed = self.removed_buffers.lock();
+        if !removed.is_empty() {
+            out.extend(removed.drain(..).map(|addr| addr as *mut c_void));
+        }
+    }
+
     // The application MUST finish using the returned buffer before calling this function again
     pub fn dequeue_frame(
         &mut self,
@@ -210,6 +219,7 @@ fn decoder_lifecycle(
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
     decoder_ready_notifier: Arc<Condvar>,
     image_queue: Arc<ImageQueue>,
+    removed_buffers: Arc<Mutex<Vec<usize>>>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
     // Leave one image for the renderer and one free acquisition slot in ImageReader.
@@ -254,9 +264,13 @@ fn decoder_lifecycle(
         }
     }))?;
 
-    // Documentation says that this call is necessary to properly dispose acquired buffers.
-    // todo: find out how to use it and avoid leaking the ImageReader
-    image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
+    // Track retired AHardwareBuffer pointers so the renderer can safely evict cached EGLImages.
+    image_reader.set_buffer_removed_listener(Box::new({
+        let removed_buffers = Arc::clone(&removed_buffers);
+        move |_, buffer| {
+            removed_buffers.lock().push(buffer.as_ptr() as usize);
+        }
+    }))?;
 
     let mime = mime_for_codec(config.codec);
 
@@ -374,6 +388,7 @@ pub fn video_decoder_split(
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
     let decoder_ready_notifier = Arc::new(Condvar::new());
     let image_queue = Arc::new(ImageQueue::default());
+    let removed_buffers = Arc::new(Mutex::new(Vec::new()));
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
@@ -381,6 +396,7 @@ pub fn video_decoder_split(
         let decoder_sink = Arc::clone(&decoder_sink);
         let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
         let image_queue = Arc::clone(&image_queue);
+        let removed_buffers = Arc::clone(&removed_buffers);
         move || {
             let mut image_reader = match ImageReader::new_with_usage(
                 1,
@@ -406,6 +422,7 @@ pub fn video_decoder_split(
                 decoder_sink,
                 decoder_ready_notifier,
                 Arc::clone(&image_queue),
+                removed_buffers,
                 &mut image_reader,
             ) {
                 frame_result_callback(Err(e));
@@ -433,6 +450,7 @@ pub fn video_decoder_split(
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
+        removed_buffers,
         config,
         selector: FrameSelector::default(),
     };

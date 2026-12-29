@@ -25,14 +25,25 @@ class Pacer {
     size_t count_ = 0;
     std::array<Output, 101> outputs_ { };
 
-    // The delay that the slowest frame of the last two seconds needed. Keeping it avoids a
-    // repeated image on the headset with every slow frame and a dropped one after it.
+    // The delay that recent frames needed, ignoring a single transient outlier once enough samples
+    // exist so one GPU hiccup does not pin latency high for a full window.
     double needed(double time, double delay) noexcept {
         needs_[count_++ % needs_.size()] = { time, delay };
-        for (size_t i = std::min(count_, needs_.size()); i--;)
-            if (time - needs_[i].time < 2000)
-                delay = std::max(delay, needs_[i].delay);
-        return delay;
+        double first = 0, second = 0;
+        unsigned recent = 0;
+        for (size_t i = std::min(count_, needs_.size()); i--;) {
+            if (time - needs_[i].time < 1000) {
+                ++recent;
+                const double d = needs_[i].delay;
+                if (d >= first) {
+                    second = first;
+                    first = d;
+                } else if (d > second) {
+                    second = d;
+                }
+            }
+        }
+        return recent >= 8 ? std::max(delay, second) : std::max(delay, first);
     }
 
 public:
@@ -67,8 +78,10 @@ public:
         const double margin = slot ? 0.2 : 1e-6;
         size_t n = 0;
         if (next_ <= steps + margin) {
-            // One long hitch must not delay everything after it for two seconds.
-            const double goal = std::min(needed(ready, required), required + 3 * step);
+            // Track the frame's true steady-state requirement (next_=1) in needed() so temporary
+            // next_ < 1 dips during catching_ do not pollute the history with fake high delays.
+            const double steadyRequired = whole ? ready - previous_ - step : required;
+            const double goal = std::min(needed(ready, steadyRequired), required + 3 * step);
             delay_ = std::max(delay_, required);
             if (slot && !catching_ && delay_ - goal >= slot)
                 catching_ = 8;
@@ -77,7 +90,7 @@ public:
                 if (catching_) // The motion gets faster by an eighth, the stream keeps its rate.
                     delay_ = std::max(goal, std::min(delay_, shown_ + step - time));
                 else if (delay_ > goal)
-                    delay_ = std::max(goal, delay_ - (slot ? 0.01 : 0.1) * step);
+                    delay_ = std::max(goal, delay_ - (slot ? 0.025 : 0.1) * step);
                 shown_ = time + delay_;
                 outputs_[n++] = { time, next_ < steps - margin ? next_ / steps : 1, shown_ };
                 next_ += catching_ ? 1.125 : 1;
@@ -182,8 +195,11 @@ public:
     }
 
     // Skip whole slots when late. A shifted grid would make the motion uneven.
-    double next(double time, bool repeated) noexcept {
-        double due = refresh_ + slot_ * (repeated ? retry_ : steps_);
+    // phaseNudgeMs gently shifts the grid into phase with headset VSync (clamped to keep
+    // whole-slot spacing within Pacer's tolerance).
+    double next(double time, bool repeated, double phaseNudgeMs = 0.0) noexcept {
+        const double nudge = repeated ? 0.0 : std::clamp(phaseNudgeMs, -0.08, 0.08);
+        double due = refresh_ + slot_ * (repeated ? retry_ : steps_) + nudge;
         if (!refresh_ || time - due > std::max(100., slot_ * steps_))
             due = time;
         else if (time - due > slot_ / 4)

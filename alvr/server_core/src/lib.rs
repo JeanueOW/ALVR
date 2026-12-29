@@ -117,6 +117,8 @@ pub struct ConnectionContext {
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
+    video_payload_pool: Mutex<Vec<Vec<u8>>>,
+    pending_video_frame: Mutex<(Duration, usize)>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
 }
 
@@ -258,6 +260,8 @@ impl ServerCoreContext {
             connection_threads: Mutex::new(Vec::new()),
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
+            video_payload_pool: Mutex::new(Vec::new()),
+            pending_video_frame: Mutex::new((Duration::ZERO, 0)),
             haptics_sender: Mutex::new(None),
         });
 
@@ -423,7 +427,29 @@ impl ServerCoreContext {
         is_idr: bool,
         nal_buffer: Vec<u8>,
     ) {
-        dbg_server_core!("send_video_nal");
+        self.send_video_slice(
+            timestamp,
+            global_view_params,
+            foveation_center_shifts,
+            is_idr,
+            0,
+            true,
+            &nal_buffer,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn send_video_slice(
+        &self,
+        timestamp: Duration,
+        global_view_params: [ViewParams; 2],
+        foveation_center_shifts: Option<[[f32; 2]; 2]>,
+        is_idr: bool,
+        slice_index: u8,
+        is_last_slice: bool,
+        nal_slice: &[u8],
+    ) {
+        dbg_server_core!("send_video_slice");
 
         // start in the corrupts state, the client didn't receive the initial IDR yet.
         static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
@@ -431,18 +457,19 @@ impl ServerCoreContext {
             LazyLock::new(|| Mutex::new(Instant::now()));
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
-            let buffer_size = nal_buffer.len();
+            let buffer_size = nal_slice.len();
 
-            if is_idr {
+            if is_idr && slice_index == 0 {
                 STREAM_CORRUPTED.store(false, Ordering::SeqCst);
             }
 
-            if let Switch::Enabled(config) = &SESSION_MANAGER
-                .read()
-                .settings()
-                .extra
-                .capture
-                .rolling_video_files
+            if slice_index == 0
+                && let Switch::Enabled(config) = &SESSION_MANAGER
+                    .read()
+                    .settings()
+                    .extra
+                    .capture
+                    .rolling_video_files
                 && Instant::now()
                     > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
             {
@@ -467,13 +494,22 @@ impl ServerCoreContext {
                     .connection
                     .avoid_video_glitching
             {
-                if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
-                    sender.send(nal_buffer.clone()).ok();
+                if let Some(mirror) = &*self.connection_context.video_mirror_sender.lock() {
+                    mirror.send(nal_slice.to_vec()).ok();
                 }
 
                 if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
-                    file.write_all(&nal_buffer).ok();
+                    file.write_all(nal_slice).ok();
                 }
+
+                let mut payload = self
+                    .connection_context
+                    .video_payload_pool
+                    .lock()
+                    .pop()
+                    .unwrap_or_default();
+                payload.clear();
+                payload.extend_from_slice(nal_slice);
 
                 let sender_result = sender.try_send(VideoPacket {
                     header: VideoPacketHeader {
@@ -481,10 +517,16 @@ impl ServerCoreContext {
                         global_view_params,
                         foveation_center_shifts,
                         is_idr,
+                        slice_index,
+                        is_last_slice,
                     },
-                    payload: nal_buffer,
+                    payload,
                 });
-                if matches!(sender_result, Err(TrySendError::Full(_))) {
+                if let Err(TrySendError::Full(packet)) = sender_result {
+                    let mut pool = self.connection_context.video_payload_pool.lock();
+                    if pool.len() < 16 {
+                        pool.push(packet.payload);
+                    }
                     STREAM_CORRUPTED.store(true, Ordering::SeqCst);
                     self.connection_context
                         .events_sender
@@ -492,17 +534,29 @@ impl ServerCoreContext {
                         .ok();
                     warn!("Dropping video packet. Reason: Can't push to network");
                 }
-            } else {
+            } else if slice_index == 0 {
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
 
-            if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
-                let encoder_latency = stats.report_frame_encoded(timestamp, buffer_size);
+            let total_frame_bytes = {
+                let mut pending = self.connection_context.pending_video_frame.lock();
+                if slice_index == 0 || pending.0 != timestamp {
+                    *pending = (timestamp, buffer_size);
+                } else {
+                    pending.1 = pending.1.saturating_add(buffer_size);
+                }
+                pending.1
+            };
+
+            if is_last_slice
+                && let Some(stats) = &mut *self.connection_context.statistics_manager.write()
+            {
+                let encoder_latency = stats.report_frame_encoded(timestamp, total_frame_bytes);
 
                 self.connection_context
                     .bitrate_manager
                     .lock()
-                    .report_frame_encoded(timestamp, encoder_latency, buffer_size);
+                    .report_frame_encoded(timestamp, encoder_latency, total_frame_bytes);
             }
         }
     }
@@ -565,6 +619,14 @@ impl ServerCoreContext {
             .write()
             .as_mut()
             .map(|stats| stats.frame_pacing(Instant::now(), enabled))
+    }
+
+    pub fn phase_nudge_ms(&self) -> f64 {
+        self.connection_context
+            .statistics_manager
+            .read()
+            .as_ref()
+            .map_or(0.0, StatisticsManager::phase_nudge_ms)
     }
 
     pub fn duration_until_next_vsync(&self) -> Option<Duration> {
