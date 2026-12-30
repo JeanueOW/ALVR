@@ -352,7 +352,7 @@ struct Generator {
     bool belowMinFps = false;
     bool bypassing = false;
     bool bypassLogged = false;
-    unsigned nativeFrames = 0;
+    unsigned nativeFrames = 0, nativeLate = 0;
     double baseInterval = 0, lastArrival = 0;
     uint64_t lastTimestamp = 0;
     unsigned missed = 0; // Refreshes since the last game frame
@@ -874,6 +874,7 @@ struct FrameGeneration::Impl {
             g.baseInterval = 0;
             g.belowMinFps = false;
             g.nativeFrames = 0;
+            g.nativeLate = 0;
             g.lastArrival = 0;
             g.lastTimestamp = 0;
         } else if (g.lastArrival > 0) {
@@ -926,14 +927,36 @@ struct FrameGeneration::Impl {
                 nativeBypass
                     = nowNative && (wasNative || !g.previous || interval <= unit * 1.15);
             } else {
-                // Base FPS limit == Off: bypass whenever the game holds the full target rate.
+                // Base FPS limit == Off: bypass once the game sustains full target rate, with
+                // hysteresis so single-frame jitter does not thrash engine/pacer resets.
                 const bool oneSlot = !missed
                     && (!g.previous || (interval <= unit * 1.15 && arrivalGap <= unit * 1.15));
-                g.nativeFrames = oneSlot ? std::min(g.nativeFrames + 1, 8u) : 0;
-                nativeBypass = g.nativeFrames >= 4;
+                const unsigned enterFrames = std::max(4u, unsigned(std::lround(g.output * 0.5)));
+                if (g.bypassing) {
+                    if (oneSlot) {
+                        g.nativeFrames = std::min(g.nativeFrames + 1, enterFrames);
+                        if (g.nativeFrames >= 4)
+                            g.nativeLate = 0;
+                    } else {
+                        g.nativeFrames = 0;
+                        const bool severe = missed >= 2
+                            || (g.previous && (interval > unit * 2.15 || arrivalGap > unit * 2.15));
+                        g.nativeLate += severe ? 2u : 1u;
+                    }
+                    nativeBypass = g.nativeLate < 2;
+                    if (!nativeBypass) {
+                        g.nativeFrames = 0;
+                        g.nativeLate = 0;
+                    }
+                } else {
+                    g.nativeLate = 0;
+                    g.nativeFrames = oneSlot ? std::min(g.nativeFrames + 1, enterFrames) : 0;
+                    nativeBypass = g.nativeFrames >= enterFrames;
+                }
             }
         } else {
             g.nativeFrames = 0;
+            g.nativeLate = 0;
         }
         const bool bypassChanged = nativeBypass != g.bypassing;
         if (bypassChanged) {
