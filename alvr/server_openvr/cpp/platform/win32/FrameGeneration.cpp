@@ -186,11 +186,61 @@ struct Stopwatch {
     }
 };
 
-// The part of the time that the GPU worked for all programs together, measured once a second
+// Optional dynamic NVML loader for hardware GR-engine utilization & clock scaling on NVIDIA GPUs.
+// Prevents P-state downclocking and Windows HAGS scheduler inflation from masking GPU headroom.
+struct NvmlApi {
+    struct Utilization {
+        unsigned int gpu;
+        unsigned int memory;
+    };
+    using InitFn = int (*)();
+    using GetCountFn = int (*)(unsigned int*);
+    using GetHandleFn = int (*)(unsigned int, void**);
+    using GetNameFn = int (*)(void*, char*, unsigned int);
+    using GetUtilFn = int (*)(void*, Utilization*);
+    using GetClockFn = int (*)(void*, int, unsigned int*);
+
+    bool ready = false;
+    GetCountFn getCount = nullptr;
+    GetHandleFn getHandle = nullptr;
+    GetNameFn getName = nullptr;
+    GetUtilFn getUtil = nullptr;
+    GetClockFn getClock = nullptr;
+
+    static const NvmlApi& Get() {
+        static NvmlApi api;
+        return api;
+    }
+
+private:
+    NvmlApi() {
+        HMODULE mod = LoadLibraryW(L"nvml.dll");
+        if (!mod)
+            return;
+        auto init = reinterpret_cast<InitFn>(GetProcAddress(mod, "nvmlInit_v2"));
+        getCount = reinterpret_cast<GetCountFn>(GetProcAddress(mod, "nvmlDeviceGetCount_v2"));
+        getHandle
+            = reinterpret_cast<GetHandleFn>(GetProcAddress(mod, "nvmlDeviceGetHandleByIndex_v2"));
+        getName = reinterpret_cast<GetNameFn>(GetProcAddress(mod, "nvmlDeviceGetName"));
+        getUtil
+            = reinterpret_cast<GetUtilFn>(GetProcAddress(mod, "nvmlDeviceGetUtilizationRates"));
+        getClock = reinterpret_cast<GetClockFn>(GetProcAddress(mod, "nvmlDeviceGetClockInfo"));
+        if (init && getCount && getHandle && getUtil && getClock && init() == 0)
+            ready = true;
+    }
+};
+
+// GPU busy fraction across all programs. Uses clock-normalized NVML hardware utilization on NVIDIA
+// GPUs (sampled every 250 ms over a 1 s rolling window) and falls back to D3DKMT on other vendors.
 class GpuLoad {
     LUID adapter { };
     double time = 0, busy = 0;
     LONGLONG total = 0, ours = 0;
+    const NvmlApi* nvml = nullptr;
+    void* nvmlDevice = nullptr;
+    double peakClock = 0;
+    std::array<double, 4> nvmlSamples { };
+    unsigned nvmlCount = 0;
 
     // in 100 ns, 0 if unknown
     LONGLONG Running(D3DKMT_QUERYSTATISTICS_TYPE type) const {
@@ -213,12 +263,79 @@ public:
         ComPtr<IDXGIAdapter> owner;
         DXGI_ADAPTER_DESC desc { };
         if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))
-            && SUCCEEDED(dxgi->GetAdapter(&owner)) && SUCCEEDED(owner->GetDesc(&desc)))
+            && SUCCEEDED(dxgi->GetAdapter(&owner)) && SUCCEEDED(owner->GetDesc(&desc))) {
             adapter = desc.AdapterLuid;
+            if (desc.VendorId == 0x10DE) {
+                const auto& api = NvmlApi::Get();
+                unsigned int count = 0;
+                if (api.ready && api.getCount(&count) == 0 && count > 0) {
+                    char target[128] { };
+                    WideCharToMultiByte(
+                        CP_UTF8, 0, desc.Description, -1, target, sizeof(target), nullptr, nullptr
+                    );
+                    void* fallback = nullptr;
+                    for (unsigned int i = 0; i < count; ++i) {
+                        void* handle = nullptr;
+                        if (api.getHandle(i, &handle) != 0 || !handle)
+                            continue;
+                        if (!fallback)
+                            fallback = handle;
+                        if (count == 1) {
+                            nvmlDevice = handle;
+                            break;
+                        }
+                        char name[128] { };
+                        if (api.getName && api.getName(handle, name, sizeof(name)) == 0
+                            && (strstr(name, target) || strstr(target, name))) {
+                            nvmlDevice = handle;
+                            break;
+                        }
+                    }
+                    if (!nvmlDevice)
+                        nvmlDevice = fallback;
+                    if (nvmlDevice)
+                        nvml = &api;
+                }
+            }
+        }
     }
+
+    bool ClockNormalized() const noexcept { return nvml && nvmlDevice && peakClock > 0; }
+
     // Returns 0 if unknown. Windows counts too much for this program while the GPU has nothing else
-    // to do, so own is what it needs at most.
+    // to do, so own is what it needs at most on the D3DKMT fallback path.
     double Get(double now, double own) {
+        if (nvml && nvmlDevice) {
+            if (time && now - time < 250)
+                return busy;
+            NvmlApi::Utilization util { };
+            unsigned int clk = 0;
+            if (nvml->getUtil(nvmlDevice, &util) == 0 && nvml->getClock(nvmlDevice, 0, &clk) == 0
+                && clk > 0) {
+                const double raw = std::clamp(util.gpu / 100.0, 0.0, 1.0);
+                if (peakClock <= 0 || (clk > peakClock && (raw >= 0.20 || peakClock < 800))) {
+                    peakClock = clk;
+                } else if (raw >= 0.90 && clk < peakClock) {
+                    // Track down gradually if thermal or power limits lower sustained boost clock.
+                    peakClock = peakClock * 0.95 + clk * 0.05;
+                }
+                const double scale
+                    = peakClock > 0 ? std::clamp(clk / peakClock, 0.1, 1.0) : 1.0;
+                nvmlSamples[nvmlCount++ % nvmlSamples.size()] = std::clamp(raw * scale, 0.0, 1.0);
+                const unsigned n = std::min<unsigned>(nvmlCount, unsigned(nvmlSamples.size()));
+                double sum = 0;
+                for (unsigned i = 0; i < n; ++i)
+                    sum += nvmlSamples[i];
+                busy = sum / n;
+                time = now;
+                return busy;
+            }
+            // Disable NVML if runtime queries fail and fall back to D3DKMT.
+            nvml = nullptr;
+            nvmlDevice = nullptr;
+            peakClock = 0;
+            time = 0;
+        }
         if (now - time < 1000)
             return busy;
         const auto oldTotal = std::exchange(total, Running(D3DKMT_QUERYSTATISTICS_NODE));
@@ -338,7 +455,7 @@ struct Generator {
     Stopwatch stopwatch;
     bool previousPrepared = false;
     bool belowMinFps = false;
-    double baseInterval = 0, lastArrival = 0;
+    double baseInterval = 0, lastArrival = 0, recentGpu = 0;
     uint64_t lastTimestamp = 0;
     unsigned missed = 0; // Refreshes since the last game frame
     uint64_t frameCount = 0, imageCount = 0; // given to the GPU
@@ -849,13 +966,14 @@ struct FrameGeneration::Impl {
         const double unit = g.cadence.slot() ? g.cadence.slot() : 1000 / g.refresh;
         if (!slot.refresh)
             slot.refresh = slot.arrival - unit;
+        double gap = 0;
         if (hardRestart) {
             g.baseInterval = 0;
             g.belowMinFps = false;
             g.lastArrival = 0;
             g.lastTimestamp = 0;
         } else if (g.lastArrival > 0) {
-            const double gap = slot.arrival - g.lastArrival;
+            gap = slot.arrival - g.lastArrival;
             const double sample = std::min(gap, 200.0);
             g.baseInterval = g.baseInterval ? g.baseInterval * 0.65 + sample * 0.35 : sample;
             if (!g.belowMinFps) {
@@ -877,13 +995,32 @@ struct FrameGeneration::Impl {
         }
         const double busy
             = g.load.Get(slot.arrival, g.processing.least() / (unit * g.cadence.steps()));
-        if (!hardRestart && !suspend) {
+        if (hardRestart || suspend) {
+            g.recentGpu = 0;
+            g.cadence.suspend();
+        } else {
+            if (gpuTime > 0)
+                g.recentGpu = gpuTime;
             const double gpuBudget = std::max(MOST_GPU_TIME, unit * g.cadence.steps());
             const double observedSteps = interval > 0 ? interval / unit : 0;
-            const bool intervalLate
-                = g.cadence.slot() > 0 && observedSteps > g.cadence.steps() + 0.5;
+            // Require the frame itself (or recent arrival EMA) to actually arrive late before
+            // counting a pose-interval jump as late; otherwise a single hitch with a pose jump on
+            // an on-time frame followed by missed=1 on the next frame gets double-counted.
+            const bool arrivalLate = gap > unit * g.cadence.steps() + 0.5
+                || g.baseInterval > unit * g.cadence.steps() + 0.5;
+            const bool intervalLate = g.cadence.slot() > 0
+                && observedSteps > g.cadence.steps() + 0.5 && (!gap || arrivalLate);
+            // When frames are arriving faster than the tier interval after a step-down, queued GPU
+            // backlog is actively draining; do not cascade-drop again until pace actually lags.
+            const bool gpuLate
+                = gpuTime > gpuBudget && (!gap || gap >= unit * g.cadence.steps() - 0.5);
             g.cadence.frame(
-                slot.arrival, missed || gpuTime > gpuBudget || intervalLate, busy, observedSteps
+                slot.arrival,
+                missed || gpuLate || intervalLate,
+                busy,
+                observedSteps,
+                g.load.ClockNormalized(),
+                g.recentGpu
             );
         }
         std::vector<Job> batch;

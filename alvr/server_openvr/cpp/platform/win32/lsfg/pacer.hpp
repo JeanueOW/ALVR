@@ -113,6 +113,8 @@ class Cadence {
     uint32_t misses_ = 0;
     int frames_ = 0;
     bool faster_ = false;
+    bool borderlineProbe_ = false;
+    bool steppedDown_ = false;
     std::array<double, 4> observed_ { };
     unsigned observedCount_ = 0;
 
@@ -139,28 +141,67 @@ public:
     double steps() const noexcept { return steps_; }
     double slowest() const noexcept { return slowest_; }
 
+    // Clear transient miss/settle tracking across loading/GC stalls (<10 FPS suspend or reset)
+    // so recovery frames draining out of a pause do not falsely downshift or double probe backoff.
+    void suspend() noexcept {
+        misses_ = 0;
+        frames_ = 0;
+        observedCount_ = 0;
+        lighterSince_ = 0;
+    }
+
     // A game frame arrived, late if there were refreshes without a new one or if the GPU cannot
     // keep up. busy is the part of the time that the GPU worked during the last second, 0 if
     // unknown. observedSteps is the measured game interval in output slots, 0 if unknown.
-    void frame(double time, bool late, double busy, double observedSteps = 0) noexcept {
+    // clockNormalized is true when busy already accounts for GPU downclocking (e.g. NVML).
+    // gpuMs is the recent measured GPU frame time in milliseconds, 0 if unknown.
+    void frame(
+        double time,
+        bool late,
+        double busy,
+        double observedSteps = 0,
+        bool clockNormalized = false,
+        double gpuMs = 0
+    ) noexcept {
         if (!started_)
             started_ = time;
         // Ignore the first 500 ms after startup (low GPU clocks, shader compilation) and the
-        // first few frames after a cadence change while queued GPU work drains.
+        // initial frames after a cadence change (longer settle after step-down to drain backlog).
         const bool warming = !changed_ && time - started_ < 500;
-        const bool active = !warming && ++frames_ > 3;
+        const int settle = steppedDown_ ? 6 : 3;
+        const bool active = !warming && ++frames_ > settle;
         misses_ = misses_ << 1 | uint32_t(active && late);
         if (active && observedSteps > 0)
             observed_[observedCount_++ % observed_.size()] = observedSteps;
         const int recent = std::popcount(misses_ & 0x3fffffff);
         const double faster = std::max(std::ceil(steps_) - 1, fastest_);
-        const double predicted = busy * steps_ / faster;
+        // Constant-rate and decreasing output-rate work (YUV conversion, fewer generated frames,
+        // compositor/desktop) does not scale up with base FPS; only the game-rate share does.
+        const double fixed = std::min(busy, 0.12);
+        const double predicted = fixed + (busy - fixed) * steps_ / faster;
         const double elapsed = time - changed_;
+
+        // Rolling-average GPU load (1 s window) can finish reflecting a rising heavy scene shortly
+        // after a failed probe drops back; after 1 s (once probe-tier samples have flushed out),
+        // track the peak lower-tier busy up to 2.5 s so leaving that heavy scene is detected.
+        if (failedTarget_ > 0 && elapsed >= 1000 && elapsed < 2500 && busy > failedBusy_)
+            failedBusy_ = busy;
+
+        // Holding a stepped-up tier cleanly for >= 3 s proves that step-up succeeded; clear any
+        // backoff left over from a lower tier so it does not penalize the next tier up.
+        if (faster_ && elapsed >= 3000 && recent == 0) {
+            hold_ = 3000;
+            failedTarget_ = failedBusy_ = 0;
+            faster_ = false;
+            borderlineProbe_ = false;
+        }
+
         // Give up quickly on a higher rate that does not work out.
         if (recent >= (faster_ && frames_ < 30 ? 2 : 4) && steps_ < slowest_) {
             // Try a higher rate less often each time the game cannot hold it.
             if (faster_ && elapsed < 10000) {
-                hold_ = std::min(2 * hold_, 60000.);
+                const double baseHold = borderlineProbe_ ? std::max(hold_, 8000.) : hold_;
+                hold_ = std::min(2 * baseHold, 60000.);
                 failedTarget_ = steps_;
                 failedBusy_ = probeBusy_;
             } else {
@@ -168,6 +209,8 @@ public:
                 failedTarget_ = failedBusy_ = 0;
             }
             faster_ = false;
+            borderlineProbe_ = false;
+            steppedDown_ = true;
             double nextSteps = std::floor(steps_) + 1;
             if (observedCount_ >= observed_.size()) {
                 const double consistent
@@ -177,13 +220,13 @@ public:
             change(time, std::min(nextSteps, slowest_));
         } else if (steps_ > fastest_ && recent < 2) {
             // Clear stale backoff when leaving a heavy area (GPU load stayed meaningfully lighter
-            // for >= 1.5 s) so recovery back to half refresh rate does not wait up to 60 s.
-            if (failedTarget_ > 0 && std::abs(failedTarget_ - faster) < 0.01 && failedBusy_ > 0.30
-                && busy > 0 && recent == 0 && frames_ >= 12 && busy <= failedBusy_ - 0.15) {
+            // for >= 1.5 s) so recovery back to a higher tier does not wait up to 60 s.
+            if (failedTarget_ > 0 && std::abs(failedTarget_ - faster) < 0.01 && failedBusy_ > 0.25
+                && busy > 0 && recent == 0 && frames_ >= 12 && busy <= failedBusy_ - 0.10) {
                 if (!lighterSince_)
                     lighterSince_ = time;
-                if (elapsed >= 2500 && time - lighterSince_ >= 1500) {
-                    hold_ = predicted < 0.72 ? 2500 : 3000;
+                if (elapsed >= 2000 && time - lighterSince_ >= 1500) {
+                    hold_ = predicted < 0.78 ? 2500 : 3000;
                     failedTarget_ = failedBusy_ = 0;
                     lighterSince_ = 0;
                 }
@@ -191,12 +234,41 @@ public:
                 lighterSince_ = 0;
             }
 
-            if (elapsed > (faster_ && recent == 0 && frames_ >= 12 && predicted < 0.75 ? 1000.
-                                                                                       : hold_)
-                // The work per frame stays the same. Rarely try a close case too, because an
-                // idle GPU lowers its clock.
-                && predicted < (elapsed > 60000 ? 1.1 : 0.9)) {
+            // Do not carry another tier's failure backoff onto a different target tier, and cap
+            // wait at 20 s when predicted GPU load is comfortably below 0.88.
+            double effHold
+                = failedTarget_ > 0 && std::abs(failedTarget_ - faster) > 0.01 ? 3000. : hold_;
+            if (predicted < 0.88)
+                effHold = std::min(effHold, 20000.);
+
+            const double confidentLimit = clockNormalized ? 0.94 : 0.92;
+            const double borderlineLimit = clockNormalized ? 1.04 : 1.15;
+            const double confidentWait
+                = faster_ && recent == 0 && frames_ >= 12 && predicted < 0.80 ? 1000. : effHold;
+            // Avoid probing right into a fresh GPU spike before the 1 s load average catches up.
+            const bool gpuTooHigh = busy >= 0.65 && gpuMs > slot_ * faster * 0.92;
+
+            bool stepUp = false;
+            bool borderline = false;
+            if (!gpuTooHigh) {
+                if (predicted < confidentLimit) {
+                    stepUp = elapsed > confidentWait;
+                } else if (busy < 0.90 && predicted < borderlineLimit) {
+                    // Downclocked GPUs (especially without clock normalization) can report ~75-85%
+                    // busy even with ample headroom; allow a backed-off probe instead of waiting
+                    // 60 s.
+                    borderline = true;
+                    stepUp = elapsed > std::max(effHold, 8000.);
+                } else if (busy < 0.92 && predicted < 1.20 && elapsed > 60000) {
+                    borderline = true;
+                    stepUp = true;
+                }
+            }
+
+            if (stepUp) {
                 faster_ = true;
+                borderlineProbe_ = borderline;
+                steppedDown_ = false;
                 probeBusy_ = busy;
                 change(time, faster);
             }
