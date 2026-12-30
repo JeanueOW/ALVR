@@ -91,7 +91,7 @@ pub fn framerate_schema() -> PresetSchemaNode {
         name: "Preferred framerate".into(),
         strings: HashMap::new(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
-        options: [60, 72, 80, 90, 120]
+        options: [60, 72, 80, 90, 120, 144]
             .into_iter()
             .map(|framerate| HigherOrderChoiceOption {
                 display_name: format!("{framerate}Hz"),

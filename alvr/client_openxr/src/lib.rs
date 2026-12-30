@@ -13,6 +13,7 @@ use alvr_common::{
     glam::{Quat, UVec2, Vec3},
     info,
     parking_lot::RwLock,
+    warn,
 };
 use alvr_graphics::GraphicsContext;
 use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, PerformanceLevel};
@@ -161,7 +162,8 @@ pub fn entry_point() {
     alvr_client_core::init_logging();
 
     const LEGACY_OPENXR_VERSION: xr::Version = xr::Version::new(1, 0, 34);
-    const CURRENT_OPENXR_VERSION: xr::Version = xr::Version::new(1, 1, 36);
+    // Meta Horizon OS gates Quest 3 extended refresh rates (96/100/144+ Hz) behind >= 1.1.63.
+    const CURRENT_OPENXR_VERSION: xr::Version = xr::Version::new(1, 1, 67);
 
     // Using a provisional platform, before we can get the runtime info
     let (loader_suffix, openxr_version) = match alvr_system_info::platform(None, None) {
@@ -317,6 +319,7 @@ pub fn entry_point() {
         } else {
             vec![90.0]
         };
+        info!("Supported display refresh rates: {refresh_rates:?}");
 
         if selected_exts.fb_color_space {
             xr_session
@@ -469,6 +472,13 @@ pub fn entry_point() {
                     xr::Event::InteractionProfileChanged(_)
                     | xr::Event::PassthroughStateChangedFB(_) => {
                         // todo
+                    }
+                    xr::Event::DisplayRefreshRateChangedFB(event) => {
+                        warn!(
+                            "Display refresh rate changed: {}Hz -> {}Hz",
+                            event.from_display_refresh_rate(),
+                            event.to_display_refresh_rate()
+                        );
                     }
                     xr::Event::UserPresenceChangedEXT(event) => {
                         debug!("user present: {:?}", event.is_user_present());

@@ -10,7 +10,7 @@ use std::{
 
 const GAZE_FILTER_TIME_CONSTANT: Duration = Duration::from_millis(30);
 const INVALID_GAZE_HOLD_DURATION: Duration = Duration::from_secs(1);
-const CENTER_HISTORY_CAPACITY: usize = 360;
+const CENTER_HISTORY_CAPACITY: usize = 512;
 const CENTER_BOUNDARY_EPSILON: f32 = 1e-5;
 
 pub struct EyeTrackedFoveation {

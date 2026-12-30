@@ -41,7 +41,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FOVEATION_CENTER_HISTORY_CAPACITY: usize = 360;
+const FOVEATION_CENTER_HISTORY_CAPACITY: usize = 512;
 
 static SERVER_CORE_CONTEXT: RwLock<Option<ServerCoreContext>> = RwLock::new(None);
 static LOCAL_VIEW_PARAMS: RwLock<[ViewParams; 2]> = RwLock::new([ViewParams::DUMMY; 2]);
@@ -330,7 +330,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
 
                             let mut head_pose_queue_lock = HEAD_POSE_QUEUE.lock();
                             head_pose_queue_lock.push_back((poll_timestamp, motion.pose));
-                            while head_pose_queue_lock.len() > 360 {
+                            while head_pose_queue_lock.len() > 512 {
                                 head_pose_queue_lock.pop_front();
                             }
 

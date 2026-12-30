@@ -147,7 +147,10 @@ pub fn package_client_openxr(flavor: ReleaseFlavor, skip_admin_priv: bool) {
     }
 
     if matches!(flavor, ReleaseFlavor::MetaStore) {
-        replace_client_openxr_manifest(r#"value = "all""#, r#"value = "quest2|questpro|quest3""#);
+        replace_client_openxr_manifest(
+            r#"value = "quest|quest2|questpro|quest3|quest3s""#,
+            r#"value = "quest2|questpro|quest3|quest3s""#,
+        );
     }
 
     build::build_android_client(Profile::Distribution);

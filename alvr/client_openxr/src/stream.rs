@@ -13,6 +13,7 @@ use alvr_common::{
     error,
     glam::{UVec2, Vec2},
     parking_lot::RwLock,
+    warn,
 };
 use alvr_graphics::{
     GraphicsContext, StreamReconstructionOptions, StreamRenderer, StreamViewParams,
@@ -128,10 +129,16 @@ impl StreamContext {
 
         let xr_exts = xr_session.instance().exts();
 
-        if xr_exts.fb_display_refresh_rate.is_some() {
-            xr_session
-                .request_display_refresh_rate(config.refresh_rate_hint)
-                .unwrap();
+        if xr_exts.fb_display_refresh_rate.is_some()
+            && let Err(e) = xr_session.request_display_refresh_rate(config.refresh_rate_hint)
+        {
+            warn!(
+                "Failed to request {}Hz display refresh rate ({e}); falling back.",
+                config.refresh_rate_hint
+            );
+            if config.refresh_rate_hint > 120.0 {
+                let _ = xr_session.request_display_refresh_rate(120.0);
+            }
         }
 
         let foveation_profile = if let Some(config) = &config.clientside_foveation_config

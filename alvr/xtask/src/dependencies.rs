@@ -367,7 +367,7 @@ fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
         fs::remove_dir_all(&temp_dir).ok();
     }
 
-    const OPENXR_VERSION: &str = "1.1.36";
+    const OPENXR_VERSION: &str = "1.1.67";
     get_openxr_loader(
         "",
         &format!(
