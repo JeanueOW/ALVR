@@ -826,7 +826,7 @@ pub struct FrameGenerationConfig {
 
     #[schema(strings(
         display_name = "Base FPS limit",
-        help = "Auto keeps the game at a steady whole-slot rate: up to the target or refresh rate in Adaptive mode (automatically bypassing frame generation when the game holds full rate), or the output rate divided by the multiplier in Fixed mode. If the game cannot keep up, it steps down to a lower steady rate such as 60, 40, or 30 FPS. Custom sets the highest rate yourself. Off never holds the game back, and Fixed mode then uses the full multiplier even above the headset refresh rate."
+        help = "Auto keeps the game at a steady rate: half of the refresh rate in Adaptive mode, the output rate divided by the multiplier in Fixed mode. If the game cannot keep up, it gets the next lower steady rate, such as 40 instead of 60 FPS. Custom sets the highest rate yourself. Off never holds the game back, and Fixed mode then uses the full multiplier even above the headset refresh rate."
     ))]
     #[schema(flag = "real-time")]
     pub base_fps_limit: FrameGenerationBaseLimit,

@@ -189,7 +189,7 @@ struct Stopwatch {
 // The part of the time that the GPU worked for all programs together, measured once a second
 class GpuLoad {
     LUID adapter { };
-    double time = 0;
+    double time = 0, busy = 0;
     LONGLONG total = 0, ours = 0;
 
     // in 100 ns, 0 if unknown
@@ -208,14 +208,6 @@ class GpuLoad {
     }
 
 public:
-    struct Sample {
-        double total = 0, other = 0;
-    };
-
-private:
-    Sample sample { };
-
-public:
     explicit GpuLoad(ID3D11Device* device) {
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> owner;
@@ -226,21 +218,17 @@ public:
     }
     // Returns 0 if unknown. Windows counts too much for this program while the GPU has nothing else
     // to do, so own is what it needs at most.
-    Sample Get(double now, double own) {
+    double Get(double now, double own) {
         if (now - time < 1000)
-            return sample;
+            return busy;
         const auto oldTotal = std::exchange(total, Running(D3DKMT_QUERYSTATISTICS_NODE));
         const auto oldOurs = std::exchange(ours, Running(D3DKMT_QUERYSTATISTICS_PROCESS_NODE));
         const double unit = 1e4 * (now - time);
-        if (oldTotal && total > oldTotal) {
-            const double other = std::max(0., (total - oldTotal - (ours - oldOurs)) / unit);
-            const double mine = std::min(std::max(0., (ours - oldOurs) / unit), own);
-            sample = { other + mine, other };
-        } else {
-            sample = { };
-        }
+        busy = oldTotal && total > oldTotal
+            ? (total - oldTotal - (ours - oldOurs)) / unit + std::min((ours - oldOurs) / unit, own)
+            : 0;
         time = now;
-        return sample;
+        return busy;
     }
 };
 
@@ -350,9 +338,6 @@ struct Generator {
     Stopwatch stopwatch;
     bool previousPrepared = false;
     bool belowMinFps = false;
-    bool bypassing = false;
-    bool bypassLogged = false;
-    unsigned nativeFrames = 0, nativeLate = 0;
     double baseInterval = 0, lastArrival = 0;
     uint64_t lastTimestamp = 0;
     unsigned missed = 0; // Refreshes since the last game frame
@@ -469,10 +454,9 @@ struct Generator {
             output = std::min(output, cap);
         // SteamVR must not run faster than the headset.
         const double shortest = std::max(1., output / refresh);
-        // In Adaptive Auto mode, step all the way up to the target/refresh rate so games that
-        // hold native refresh rate automatically bypass frame generation.
+        // Half the refresh rate leaves the GPU time for the images in between.
         const double steps = limit > 0 ? output / limit
-            : limit < 0                ? std::ceil(shortest - 0.01)
+            : limit < 0                ? std::ceil(2 * output / refresh - 0.01)
                                        : 1;
         cadence
             = { 1000 / output, std::max(steps, shortest), std::ceil(shortest - 0.01), limit != 0 };
@@ -865,28 +849,19 @@ struct FrameGeneration::Impl {
         const double unit = g.cadence.slot() ? g.cadence.slot() : 1000 / g.refresh;
         if (!slot.refresh)
             slot.refresh = slot.arrival - unit;
-        const bool canBypass
-            = g.config.adaptive && g.cadence.slot() > 0 && g.output <= g.refresh + 0.1;
-        const bool wasNative
-            = canBypass && g.cadence.adapts() && g.cadence.steps() <= 1.0 + 1e-6;
-        double arrivalGap = 0;
         if (hardRestart) {
             g.baseInterval = 0;
             g.belowMinFps = false;
-            g.nativeFrames = 0;
-            g.nativeLate = 0;
             g.lastArrival = 0;
             g.lastTimestamp = 0;
         } else if (g.lastArrival > 0) {
-            arrivalGap = slot.arrival - g.lastArrival;
-            const double sample = std::min(arrivalGap, 200.0);
+            const double gap = slot.arrival - g.lastArrival;
+            const double sample = std::min(gap, 200.0);
             g.baseInterval = g.baseInterval ? g.baseInterval * 0.65 + sample * 0.35 : sample;
             if (!g.belowMinFps) {
-                if (arrivalGap > DISABLE_SINGLE_GAP_MS
-                    || g.baseInterval > DISABLE_AVG_INTERVAL_MS)
+                if (gap > DISABLE_SINGLE_GAP_MS || g.baseInterval > DISABLE_AVG_INTERVAL_MS)
                     g.belowMinFps = true;
-            } else if (arrivalGap <= DISABLE_SINGLE_GAP_MS
-                       && g.baseInterval <= MIN_BASE_FPS_INTERVAL_MS) {
+            } else if (gap <= DISABLE_SINGLE_GAP_MS && g.baseInterval <= MIN_BASE_FPS_INTERVAL_MS) {
                 g.belowMinFps = false;
             }
         }
@@ -900,97 +875,29 @@ struct FrameGeneration::Impl {
                     + unit * std::max(1., std::round((slot.arrival - last.arrival) / unit));
             interval = slot.refresh - last.refresh;
         }
-        const auto gpuLoad
+        const double busy
             = g.load.Get(slot.arrival, g.processing.least() / (unit * g.cadence.steps()));
-        const double busy = gpuLoad.total;
         if (!hardRestart && !suspend) {
             const double gpuBudget = std::max(MOST_GPU_TIME, unit * g.cadence.steps());
             const double observedSteps = interval > 0 ? interval / unit : 0;
-            const double lateMargin = g.cadence.steps() <= 1.05 ? 0.25 : 0.5;
             const bool intervalLate
-                = g.cadence.slot() > 0 && observedSteps > g.cadence.steps() + lateMargin;
+                = g.cadence.slot() > 0 && observedSteps > g.cadence.steps() + 0.5;
             g.cadence.frame(
-                slot.arrival,
-                missed || gpuTime > gpuBudget || intervalLate,
-                busy,
-                observedSteps,
-                gpuLoad.other,
-                canBypass
+                slot.arrival, missed || gpuTime > gpuBudget || intervalLate, busy, observedSteps
             );
         }
-        bool nativeBypass = false;
-        if (!suspend && canBypass) {
-            if (g.cadence.adapts()) {
-                const bool nowNative = g.cadence.steps() <= 1.0 + 1e-6;
-                // When stepping up from 2 -> 1 on a 2-slot frame, finish interpolating this
-                // last wider interval before bypassing on the next 1-slot frame.
-                nativeBypass
-                    = nowNative && (wasNative || !g.previous || interval <= unit * 1.15);
-            } else {
-                // Base FPS limit == Off: bypass once the game sustains full target rate, with
-                // hysteresis so single-frame jitter does not thrash engine/pacer resets.
-                const bool oneSlot = !missed
-                    && (!g.previous || (interval <= unit * 1.15 && arrivalGap <= unit * 1.15));
-                const unsigned enterFrames = std::max(4u, unsigned(std::lround(g.output * 0.5)));
-                if (g.bypassing) {
-                    if (oneSlot) {
-                        g.nativeFrames = std::min(g.nativeFrames + 1, enterFrames);
-                        if (g.nativeFrames >= 4)
-                            g.nativeLate = 0;
-                    } else {
-                        g.nativeFrames = 0;
-                        const bool severe = missed >= 2
-                            || (g.previous && (interval > unit * 2.15 || arrivalGap > unit * 2.15));
-                        g.nativeLate += severe ? 2u : 1u;
-                    }
-                    nativeBypass = g.nativeLate < 2;
-                    if (!nativeBypass) {
-                        g.nativeFrames = 0;
-                        g.nativeLate = 0;
-                    }
-                } else {
-                    g.nativeLate = 0;
-                    g.nativeFrames = oneSlot ? std::min(g.nativeFrames + 1, enterFrames) : 0;
-                    nativeBypass = g.nativeFrames >= enterFrames;
-                }
-            }
-        } else {
-            g.nativeFrames = 0;
-            g.nativeLate = 0;
-        }
-        const bool bypassChanged = nativeBypass != g.bypassing;
-        if (bypassChanged) {
-            g.bypassing = nativeBypass;
-            g.processing = { };
-            if (!nativeBypass && !suspend && g.bypassLogged) {
-                g.bypassLogged = false;
-                Info("Frame generation resumed (base rate below %.0f FPS).", g.output);
-            }
-        }
-        if (nativeBypass && !g.bypassLogged && g.previous && interval > 0
-            && interval <= unit * 1.15) {
-            g.bypassLogged = true;
-            Info("Frame generation auto-bypassed (base rate reached %.0f FPS).", g.output);
-        }
-        const bool passthrough = suspend || nativeBypass;
         std::vector<Job> batch;
         uint64_t after = lastOutput;
         unsigned missing = 0;
         {
             ContextLock lock(g.shared.Get());
-            if (hardRestart || suspend) {
-                if (g.previous || suspend) {
-                    g.engine->reset();
-                    g.pacer = { };
-                    g.previous = nullptr;
-                    g.previousPrepared = false;
-                }
-            } else if (bypassChanged) {
+            if ((hardRestart || suspend) && (g.previous || suspend)) {
                 g.engine->reset();
                 g.pacer = { };
+                g.previous = nullptr;
                 g.previousPrepared = false;
             }
-            if (passthrough) {
+            if (suspend) {
                 if (timestamp > after) {
                     auto input = std::ranges::find_if(inputs, [](auto& input) {
                         return input.use_count() == 1;

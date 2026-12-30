@@ -109,13 +109,10 @@ public:
 class Cadence {
     double slot_ = 0, fastest_ = 1, slowest_ = 1, retry_ = 1;
     double steps_ = 1, refresh_ = 0, started_ = 0, changed_ = 0, hold_ = 3000;
-    double probeBusy_ = 0, probeGameBusy_ = 0;
-    double failedTarget_ = 0, failedBusy_ = 0, failedGameBusy_ = 0, lighterSince_ = 0;
+    double probeBusy_ = 0, failedTarget_ = 0, failedBusy_ = 0, lighterSince_ = 0;
     uint32_t misses_ = 0;
     int frames_ = 0;
-    bool adapt_ = false;
     bool faster_ = false;
-    bool probeAmbiguous_ = false;
     std::array<double, 4> observed_ { };
     unsigned observedCount_ = 0;
 
@@ -136,67 +133,41 @@ public:
         , fastest_(fastest)
         , slowest_(adapt ? std::max(fastest, std::floor(100 / slot + 1e-6)) : fastest)
         , retry_(retry)
-        , steps_(fastest)
-        , adapt_(adapt) { }
+        , steps_(fastest) { }
 
     double slot() const noexcept { return slot_; }
     double steps() const noexcept { return steps_; }
     double slowest() const noexcept { return slowest_; }
-    bool adapts() const noexcept { return adapt_; }
 
     // A game frame arrived, late if there were refreshes without a new one or if the GPU cannot
     // keep up. busy is the part of the time that the GPU worked during the last second, 0 if
-    // unknown; gameBusy excludes our own frame generation process so stepping up to native rate
-    // (where frame generation is bypassed) does not count LSFG cost that will disappear.
-    void frame(
-        double time,
-        bool late,
-        double busy,
-        double observedSteps = 0,
-        double gameBusy = 0,
-        bool bypassAtOne = false
-    ) noexcept {
+    // unknown. observedSteps is the measured game interval in output slots, 0 if unknown.
+    void frame(double time, bool late, double busy, double observedSteps = 0) noexcept {
         if (!started_)
             started_ = time;
-        const bool atNative = bypassAtOne && steps_ <= 1.05;
         // Ignore the first 500 ms after startup (low GPU clocks, shader compilation) and the
-        // initial frames after a cadence change while queued GPU work drains or boost clocks ramp.
+        // first few frames after a cadence change while queued GPU work drains.
         const bool warming = !changed_ && time - started_ < 500;
-        const int settleFrames = faster_ && atNative ? 10 : 3;
-        const bool active = !warming && ++frames_ > settleFrames;
+        const bool active = !warming && ++frames_ > 3;
         misses_ = misses_ << 1 | uint32_t(active && late);
         if (active && observedSteps > 0)
             observed_[observedCount_++ % observed_.size()] = observedSteps;
         const int recent = std::popcount(misses_ & 0x3fffffff);
         const double faster = std::max(std::ceil(steps_) - 1, fastest_);
-        const bool toBypass = bypassAtOne && faster <= 1.0 + 1e-6;
-        // When stepping up to native rate with auto-bypass, LSFG overhead drops to zero and only
-        // lightweight YUV conversion remains, so scale the game's GPU load instead of total load.
-        const double predicted = toBypass
-            ? (busy > 0 ? gameBusy * steps_ / faster + 0.05 : 0)
-            : busy * steps_ / faster;
-        // At native 120 Hz a 30-frame window is only 0.25 s, so tolerate brief 1-5 frame hitches
-        // steady-state and 1-3 frames during post-step-up clock ramp, while still dropping
-        // sustained <=100 FPS loads within ~0.25 s.
-        const int dropThreshold
-            = atNative ? (faster_ && frames_ < 45 ? 4 : 6) : (faster_ && frames_ < 30 ? 2 : 4);
+        const double predicted = busy * steps_ / faster;
         const double elapsed = time - changed_;
         // Give up quickly on a higher rate that does not work out.
-        if (recent >= dropThreshold && steps_ < slowest_) {
-            // Only treat a drop within 10 s as a failed step-up probe; holding longer proves the
-            // step-up worked and resets backoff so isolated hitches do not cascade hold_.
+        if (recent >= (faster_ && frames_ < 30 ? 2 : 4) && steps_ < slowest_) {
+            // Try a higher rate less often each time the game cannot hold it.
             if (faster_ && elapsed < 10000) {
-                const double nextHold = probeAmbiguous_ ? std::max(2 * hold_, 15000.) : 2 * hold_;
-                hold_ = std::min(nextHold, 60000.);
+                hold_ = std::min(2 * hold_, 60000.);
                 failedTarget_ = steps_;
                 failedBusy_ = probeBusy_;
-                failedGameBusy_ = probeGameBusy_;
             } else {
                 hold_ = 3000;
-                failedTarget_ = failedBusy_ = failedGameBusy_ = 0;
+                failedTarget_ = failedBusy_ = 0;
             }
             faster_ = false;
-            probeAmbiguous_ = false;
             double nextSteps = std::floor(steps_) + 1;
             if (observedCount_ >= observed_.size()) {
                 const double consistent
@@ -205,49 +176,28 @@ public:
             }
             change(time, std::min(nextSteps, slowest_));
         } else if (steps_ > fastest_ && recent < 2) {
-            // If GPU load dropped meaningfully below where the last probe to `faster` failed and
-            // stayed lighter for >= 1.5 s, clear stale backoff so leaving a heavy area recovers
-            // promptly without looping on CPU-bound scenes where GPU load stayed flat.
-            const bool isLighter = failedTarget_ > 0 && std::abs(failedTarget_ - faster) < 0.01
-                && failedBusy_ > 0 && busy > 0 && recent == 0 && frames_ >= 12
-                && (toBypass
-                        ? (failedGameBusy_ > 0.25 && gameBusy <= failedGameBusy_ - 0.12
-                           && busy <= failedBusy_ - 0.12)
-                        : (failedBusy_ > 0.30 && busy <= failedBusy_ - 0.15));
-            if (isLighter) {
+            // Clear stale backoff when leaving a heavy area (GPU load stayed meaningfully lighter
+            // for >= 1.5 s) so recovery back to half refresh rate does not wait up to 60 s.
+            if (failedTarget_ > 0 && std::abs(failedTarget_ - faster) < 0.01 && failedBusy_ > 0.30
+                && busy > 0 && recent == 0 && frames_ >= 12 && busy <= failedBusy_ - 0.15) {
                 if (!lighterSince_)
                     lighterSince_ = time;
                 if (elapsed >= 2500 && time - lighterSince_ >= 1500) {
                     hold_ = predicted < 0.72 ? 2500 : 3000;
-                    failedTarget_ = failedBusy_ = failedGameBusy_ = 0;
+                    failedTarget_ = failedBusy_ = 0;
                     lighterSince_ = 0;
                 }
             } else {
                 lighterSince_ = 0;
             }
 
-            bool ambiguous = false;
-            bool canStepUp = false;
-            if (predicted < 0.9) {
-                const double waitMs
-                    = faster_ && recent == 0 && frames_ >= 12 && predicted < 0.75 ? 1000. : hold_;
-                canStepUp = elapsed > waitMs;
-            } else if (toBypass && busy < 0.93 && gameBusy < 0.78) {
-                // Capped 60 FPS GPUs downclock so D3DKMT reports inflated gameBusy even when a
-                // game can hold native rate once boost clocks ramp up. Probe with backoff instead
-                // of staying trapped at 60 FPS.
-                ambiguous = true;
-                canStepUp = elapsed > std::max(hold_, 4000.);
-            } else if (predicted < 1.1 && elapsed > 60000) {
-                ambiguous = true;
-                canStepUp = true;
-            }
-
-            if (canStepUp) {
+            if (elapsed > (faster_ && recent == 0 && frames_ >= 12 && predicted < 0.75 ? 1000.
+                                                                                       : hold_)
+                // The work per frame stays the same. Rarely try a close case too, because an
+                // idle GPU lowers its clock.
+                && predicted < (elapsed > 60000 ? 1.1 : 0.9)) {
                 faster_ = true;
-                probeAmbiguous_ = ambiguous;
                 probeBusy_ = busy;
-                probeGameBusy_ = gameBusy;
                 change(time, faster);
             }
         } else {
