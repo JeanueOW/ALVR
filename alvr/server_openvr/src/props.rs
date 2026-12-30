@@ -329,6 +329,7 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
         }
         set_prop(DeviceProvidesBatteryStatusBool, "true");
         set_prop(ContainsProximitySensorBool, "true");
+        set_prop(HmdAllowSupersampleFilteringBool, "true");
 
         for prop in &settings.headset.extra_openvr_props {
             set_prop(prop.key, &prop.value);

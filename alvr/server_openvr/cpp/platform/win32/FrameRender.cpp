@@ -34,6 +34,17 @@ static DirectX::XMMATRIX HmdMatrix_AsDxMatOrientOnly(vr::HmdMatrix34_t& m) {
     return DirectX::XMLoadFloat4x4(&f);
 }
 
+namespace {
+struct FrameRenderCBuffer {
+    float encodingGamma;
+    float _align0;
+    float _align1;
+    float _align2;
+    float texBounds[2][4];
+};
+static_assert(sizeof(FrameRenderCBuffer) == 48);
+} // namespace
+
 FrameRender::FrameRender(std::shared_ptr<CD3DRender> pD3DRender, bool outputYuv)
     : m_pD3DRender(pD3DRender)
     , m_outputYuv(outputYuv || Settings_Instance()->m_enableHdr) {
@@ -203,15 +214,16 @@ bool FrameRender::Startup() {
     //
     // Create frame render CBuffer
     //
-    struct FrameRenderBuffer {
-        float encodingGamma;
-        float _align0;
-        float _align1;
-        float _align2;
+    FrameRenderCBuffer frameRenderStruct = {
+        (float)(1.0 / Settings_Instance()->m_encodingGamma),
+        0.0f,
+        0.0f,
+        0.0f,
+        { { 0.0f, 0.0f, 1.0f, 1.0f }, { 0.0f, 0.0f, 1.0f, 1.0f } }
     };
-    FrameRenderBuffer frameRenderStruct
-        = { (float)(1.0 / Settings_Instance()->m_encodingGamma), 0.0f, 0.0f, 0.0f };
-    m_pFrameRenderCBuffer.Attach(CreateBuffer(m_pD3DRender->GetDevice(), frameRenderStruct));
+    m_pFrameRenderCBuffer.Attach(
+        CreateBuffer(m_pD3DRender->GetDevice(), frameRenderStruct, D3D11_USAGE_DEFAULT)
+    );
 
     //
     // Create vertex buffer
@@ -274,9 +286,9 @@ bool FrameRender::Startup() {
     D3D11_SAMPLER_DESC sampDesc;
     ZeroMemory(&sampDesc, sizeof(sampDesc));
     sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
-    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
-    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
-    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sampDesc.MaxAnisotropy = D3D11_REQ_MAXANISOTROPY;
     sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sampDesc.MinLOD = 0;
@@ -693,36 +705,56 @@ bool FrameRender::RenderFrame(
             );
         }
 
+        const uint32_t overlayFlag = (i > 0) ? (1u << 6) : 0u;
+        const uint32_t viewL = 0u + (inputColorAdjust * 2u) + overlayFlag;
+        const uint32_t viewR = 1u + (inputColorAdjust * 2u) + overlayFlag;
+
         // We discard the z value because we never want any clipping,
         // but we do want the w value for perspective correction.
         SimpleVertex vertices[] = {
             // Left View
             { DirectX::XMFLOAT4(vertsL[0].x, vertsL[0].y, 0.5, vertsL[0].w),
               DirectX::XMFLOAT2(bound[0].uMin, bound[0].vMax),
-              0 + (inputColorAdjust * 2) },
+              viewL },
             { DirectX::XMFLOAT4(vertsL[1].x, vertsL[1].y, 0.5, vertsL[1].w),
               DirectX::XMFLOAT2(bound[0].uMax, bound[0].vMin),
-              0 + (inputColorAdjust * 2) },
+              viewL },
             { DirectX::XMFLOAT4(vertsL[2].x, vertsL[2].y, 0.5, vertsL[2].w),
               DirectX::XMFLOAT2(bound[0].uMax, bound[0].vMax),
-              0 + (inputColorAdjust * 2) },
+              viewL },
             { DirectX::XMFLOAT4(vertsL[3].x, vertsL[3].y, 0.5, vertsL[3].w),
               DirectX::XMFLOAT2(bound[0].uMin, bound[0].vMin),
-              0 + (inputColorAdjust * 2) },
+              viewL },
             // Right View
             { DirectX::XMFLOAT4(vertsR[0].x, vertsR[0].y, 0.5, vertsR[0].w),
               DirectX::XMFLOAT2(bound[1].uMin, bound[1].vMax),
-              1 + (inputColorAdjust * 2) },
+              viewR },
             { DirectX::XMFLOAT4(vertsR[1].x, vertsR[1].y, 0.5, vertsR[1].w),
               DirectX::XMFLOAT2(bound[1].uMax, bound[1].vMin),
-              1 + (inputColorAdjust * 2) },
+              viewR },
             { DirectX::XMFLOAT4(vertsR[2].x, vertsR[2].y, 0.5, vertsR[2].w),
               DirectX::XMFLOAT2(bound[1].uMax, bound[1].vMax),
-              1 + (inputColorAdjust * 2) },
+              viewR },
             { DirectX::XMFLOAT4(vertsR[3].x, vertsR[3].y, 0.5, vertsR[3].w),
               DirectX::XMFLOAT2(bound[1].uMin, bound[1].vMin),
-              1 + (inputColorAdjust * 2) },
+              viewR },
         };
+
+        FrameRenderCBuffer frameRenderStruct = {
+            (float)(1.0 / Settings_Instance()->m_encodingGamma),
+            0.0f,
+            0.0f,
+            0.0f,
+            { { std::min(bound[0].uMin, bound[0].uMax),
+                std::min(bound[0].vMin, bound[0].vMax),
+                std::max(bound[0].uMin, bound[0].uMax),
+                std::max(bound[0].vMin, bound[0].vMax) },
+              { std::min(bound[1].uMin, bound[1].uMax),
+                std::min(bound[1].vMin, bound[1].vMax),
+                std::max(bound[1].uMin, bound[1].uMax),
+                std::max(bound[1].vMin, bound[1].vMax) } }
+        };
+        UpdateBuffer(m_pD3DRender->GetContext(), m_pFrameRenderCBuffer.Get(), &frameRenderStruct);
 
         D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
         HRESULT hr = m_pD3DRender->GetContext()->Map(
