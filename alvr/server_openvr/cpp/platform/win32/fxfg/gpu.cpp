@@ -117,10 +117,70 @@ struct Transfers {
           b(d, w, h, rgba, D3D11_BIND_SHADER_RESOURCE) {}
 };
 
+#ifdef FX_LINE_FLOW
+struct LineFlow {
+    static constexpr auto format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    ComPtr<ID3D11ComputeShader> profiles, consensus, correct;
+    Texture evidence, matches;
+
+    explicit LineFlow(ID3D11Device* device)
+        // 73 displacements, 8x6 tiles along each axis. Row 0 is the global fit.
+        : evidence(device, 73, 96, format, readWrite), matches(device, 2, 9, format, readWrite) {
+        check(device->CreateComputeShader(fxshader::lineProfiles, sizeof(fxshader::lineProfiles),
+                                          nullptr, &profiles), "Line profiles");
+        check(device->CreateComputeShader(fxshader::lineConsensus, sizeof(fxshader::lineConsensus),
+                                          nullptr, &consensus), "Line consensus");
+        check(device->CreateComputeShader(fxshader::correctLines, sizeof(fxshader::correctLines),
+                                          nullptr, &correct), "Line correction");
+    }
+};
+#endif
+
+#ifdef FX_EMBED_RANKED_FLOW
+struct FlowRefinement {
+    ComPtr<ID3D11ComputeShader> search, rank, confidence, smooth;
+
+    FlowRefinement(ID3D11Device* device, bool full) {
+        check(device->CreateComputeShader(fxshader::ranked_smooth, sizeof(fxshader::ranked_smooth),
+                                          nullptr, &smooth), "Flow smoothing");
+        if (!full) return;
+        check(device->CreateComputeShader(fxshader::ranked_search, sizeof(fxshader::ranked_search),
+                                          nullptr, &search), "Coarse motion search");
+        check(device->CreateComputeShader(fxshader::ranked_rank, sizeof(fxshader::ranked_rank),
+                                          nullptr, &rank), "Motion ranking");
+        check(device->CreateComputeShader(fxshader::ranked_confidence, sizeof(fxshader::ranked_confidence),
+                                          nullptr, &confidence), "Motion confidence");
+    }
+};
+
+struct RefinementGrids {
+    Texture coarse, ranked, checked, smoothed;
+
+    RefinementGrids(ID3D11Device* device, const std::vector<Level>& levels, bool full) {
+        auto grid = [&](const Level& level) {
+            return Texture(device, (level.width+3)/4, (level.height+3)/4,
+                           DXGI_FORMAT_R16G16B16A16_FLOAT, readWrite);
+        };
+        smoothed = grid(levels[1]);
+        // Small inputs may have no eighth-resolution motion layer.
+        if (!full || levels.size() < 4) return;
+        coarse = grid(levels[3]);
+        ranked = grid(levels[2]);
+        checked = grid(levels[2]);
+    }
+};
+#endif
+
 struct Frames {
     std::unique_ptr<Transfers> transfers;
     std::vector<Level> levels;
     Texture halfSource;
+#ifdef FX_EMBED_RANKED_FLOW
+    std::unique_ptr<RefinementGrids> grids;
+#endif
+#ifdef FX_LINE_FLOW
+    Texture corrected;
+#endif
     int mode;
 
     static DXGI_FORMAT lumaFormat(int mode, size_t index) {
@@ -274,6 +334,12 @@ struct FxContext {
     ComPtr<ID3D11ComputeShader> sprite, wideCoarse;
     ComPtr<ID3D11ComputeShader> halfLuma, halfRefine, halfFlow, halfPair, halfRgb, halfRgbPair;
     ComPtr<ID3D11ComputeShader> compactLuma;
+#ifdef FX_EMBED_RANKED_FLOW
+    std::unique_ptr<FlowRefinement> refinement;
+#endif
+#ifdef FX_LINE_FLOW
+    std::unique_ptr<LineFlow> lines;
+#endif
     bool useHalf = false;
     enum class PanMode { Automatic, Local, Wide };
     PanMode panMode = PanMode::Automatic;
@@ -417,6 +483,59 @@ struct FxContext {
         ctx->CSSetShaderResources(2, 3, clear);
     }
 
+#ifdef FX_LINE_FLOW
+    bool useLines(bool pure) const {
+        return pure && bundle == &fxshader::standard && !useHalf && !pixelArt;
+    }
+
+    void correctLines() {
+        auto& level = frames->levels.front();
+        const Settings settings{level.width, level.height, 0, 0, {}};
+        auto* luma = level.luma.srv.Get();
+        run(lines->profiles.Get(), settings, 96, 1, luma, nullptr, 0, lines->evidence.uav.Get());
+        run(lines->consensus.Get(), settings, 2, 9, nullptr, lines->evidence.srv.Get(), 0, lines->matches.uav.Get());
+        run(lines->correct.Get(), settings, (level.width+31)/32, (level.height+31)/32,
+            luma, level.flow.srv.Get(), 0, frames->corrected.uav.Get(), lines->matches.srv.Get());
+        // Cached composition and all phases reuse the same corrected vectors.
+        std::swap(level.flow, frames->corrected);
+    }
+#endif
+
+#ifdef FX_EMBED_RANKED_FLOW
+    bool refineMotion(bool pure) const {
+        if (!pure || pixelArt || frames->levels.size() < 2) return false;
+        return useHalf ? bundle == &fxshader::performance : bundle == &fxshader::standard;
+    }
+
+    // Run after estimation of this level and before binding it as the parent
+    // of the next level. All output phases share the resulting motion field.
+    void refineLevel(size_t index) {
+        auto& grids = *frames->grids;
+        auto& level = frames->levels[index];
+        const UINT w = (level.width+3)/4, h = (level.height+3)/4;
+        const Settings grid{w, h, 0, 0, {}};
+        auto* motion = level.flow.srv.Get();
+        auto* luma = level.luma.srv.Get();
+        if (index == 2 && grids.coarse.resource) {
+            const auto& parent = frames->levels[3];
+            const UINT x = (parent.width+3)/4, y = (parent.height+3)/4;
+            // One thread group per parent cell. Only the proposal scorer uses
+            // this extra search, leaving the original parent field intact.
+            run(refinement->search.Get(), {x, y, 0, 0, {}}, x, y,
+                parent.luma.srv.Get(), parent.flow.srv.Get(), 0, grids.coarse.uav.Get());
+            run(refinement->rank.Get(), grid, (w+7)/8, (h+7)/8,
+                motion, luma, 0, grids.ranked.uav.Get(), grids.coarse.srv.Get());
+            run(refinement->confidence.Get(), grid, (w+7)/8, (h+7)/8,
+                motion, luma, 0, grids.checked.uav.Get(), grids.ranked.srv.Get());
+            std::swap(level.flow, grids.checked);
+        } else if (index == 1) {
+            run(refinement->smooth.Get(), grid, (w+7)/8, (h+7)/8,
+                motion, luma, 0, grids.smoothed.uav.Get());
+            std::swap(level.flow, grids.smoothed);
+        }
+    }
+#endif
+
     void resize(UINT w, UINT h, bool pure) {
         if (std::min(w,h) < 32 || std::max(w,h) > 16384)
             throw std::invalid_argument("Invalid image dimensions");
@@ -428,6 +547,18 @@ struct FxContext {
         auto& full = frames->levels.front();
         if (!firstLevel(pure) && !full.flow.resource)
             full = Level(device.Get(), w, h, Frames::lumaFormat(lumaMode, 0));
+#ifdef FX_EMBED_RANKED_FLOW
+        if (refineMotion(pure) && !frames->grids) {
+            if (!refinement) refinement = std::make_unique<FlowRefinement>(device.Get(), !useHalf);
+            frames->grids = std::make_unique<RefinementGrids>(device.Get(), frames->levels, !useHalf);
+        }
+#endif
+#ifdef FX_LINE_FLOW
+        if (useLines(pure) && !frames->corrected.resource) {
+            if (!lines) lines = std::make_unique<LineFlow>(device.Get());
+            frames->corrected = Texture(device.Get(), (w+3)/4, (h+3)/4, LineFlow::format, readWrite);
+        }
+#endif
     }
 
     void prepare(const uint8_t* a, const uint8_t* b, bool timed,
@@ -543,9 +674,16 @@ struct FxContext {
             ctx->CSSetShaderResources(5, 1, &previousAlt);
             previousAlt = it->alternative.srv.Get();
 #endif
+#ifdef FX_EMBED_RANKED_FLOW
+            if (!training && refineMotion(flowOnly))
+                refineLevel(static_cast<size_t>(&*it - frames->levels.data()));
+#endif
             coarse = it->flow.srv.Get();
         }
         if (detectCut) ctx->CSSetShaderResources(0, 1, images);
+#ifdef FX_LINE_FLOW
+        if (useLines(flowOnly) && !training) correctLines();
+#endif
     }
 
     void fuse(Settings settings, UINT multiplier, ID3D11UnorderedAccessView* const* outputs,

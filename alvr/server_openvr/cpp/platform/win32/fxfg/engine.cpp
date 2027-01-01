@@ -1,3 +1,7 @@
+// ALVR's adapter for Frayxel v0.9.2. The other files here are vendored from its source, because
+// upstream has no tag or Windows package of that version:
+// https://github.com/shiquc/Frayxel-Frame-Generation at 668cb01e155c
+// Only frayxel.h is changed, for FRAYXEL_STATIC. build.rs compiles and embeds the shaders.
 #include "../lsfg/pipeline.hpp"
 #include "d3d11_batch.h"
 #include "frayxel.h"

@@ -174,6 +174,17 @@ mod fxfg_shaders {
 
     const HDR_PASSES: &[usize] = &[0, 6, 8, 14, 16, 17, 20, 21, 22, 23, 24, 25, 26];
 
+    // Motion refinement passes used by gpu.cpp: (blob name, shader file, entry point).
+    const REFINEMENT_PASSES: &[(&str, &str, &str)] = &[
+        ("lineProfiles", "line_flow.hlsl", "lineProfiles"),
+        ("lineConsensus", "line_flow.hlsl", "lineConsensus"),
+        ("correctLines", "line_flow.hlsl", "correctLines"),
+        ("ranked_search", "ranked_flow/search.hlsl", "main"),
+        ("ranked_rank", "ranked_flow/rank.hlsl", "main"),
+        ("ranked_confidence", "ranked_flow/confidence.hlsl", "main"),
+        ("ranked_smooth", "ranked_flow/smooth.hlsl", "main"),
+    ];
+
     fn compile_one(source: &[u8], entry: &str, defines: &[(&str, &str)]) -> Vec<u8> {
         let c_entry = CString::new(entry).unwrap();
         let c_target = CString::new("cs_5_0").unwrap();
@@ -254,12 +265,20 @@ mod fxfg_shaders {
         let balanced_path = shader_dir.join("balanced.hlsl");
         let out_path = out_dir.join("embedded_shaders.h");
 
-        println!("cargo:rerun-if-changed={}", midpoint_path.display());
-        println!("cargo:rerun-if-changed={}", balanced_path.display());
+        let mut deps = vec![midpoint_path.clone(), balanced_path.clone()];
+        deps.extend(
+            REFINEMENT_PASSES
+                .iter()
+                .map(|(_, file, _)| shader_dir.join(file)),
+        );
+        for dep in &deps {
+            println!("cargo:rerun-if-changed={}", dep.display());
+        }
+        deps.push("build.rs".into());
 
         let up_to_date = (|| -> Option<bool> {
             let out_mtime = fs::metadata(&out_path).ok()?.modified().ok()?;
-            for dep in [&midpoint_path, &balanced_path, Path::new("build.rs")] {
+            for dep in &deps {
                 if fs::metadata(dep).ok()?.modified().ok()? > out_mtime {
                     return Some(false);
                 }
@@ -273,16 +292,22 @@ mod fxfg_shaders {
 
         let midpoint_raw = fs::read(&midpoint_path).expect("read midpoint.hlsl");
         let balanced_raw = fs::read(&balanced_path).expect("read balanced.hlsl");
+        let refinement_raw: Vec<Vec<u8>> = REFINEMENT_PASSES
+            .iter()
+            .map(|(_, file, _)| fs::read(shader_dir.join(file)).expect(file))
+            .collect();
 
         let mut perf_raw = b"#define FX_PERFORMANCE 1\n".to_vec();
         perf_raw.extend_from_slice(&midpoint_raw);
 
         let build_src = |raw: &[u8], hdr: bool| -> Vec<u8> {
-            let mut s = Vec::with_capacity(raw.len() + 64);
+            let mut s = Vec::with_capacity(raw.len() + 128);
             if hdr {
-                s.extend_from_slice(b"#define FX_HDR 1\n");
+                s.extend_from_slice(b"#define FX_HDR 1\n#define FX_HDR_EDGES 1\n");
             }
-            s.extend_from_slice(b"#define FX_PAN_SUPPORT 5u\n#define FX_AUTO_CUT 1\n");
+            s.extend_from_slice(
+                b"#define FX_RANKED_FLOW 1\n#define FX_PAN_SUPPORT 5u\n#define FX_AUTO_CUT 1\n",
+            );
             s.extend_from_slice(raw);
             s
         };
@@ -295,7 +320,7 @@ mod fxfg_shaders {
         half_bal.extend_from_slice(&balanced_raw);
 
         // Build all compilation jobs and execute in parallel across available CPU cores.
-        let mut jobs: Vec<(String, &[u8], &str, &[(&str, &str)])> = Vec::with_capacity(82);
+        let mut jobs: Vec<(String, &[u8], &str, &[(&str, &str)])> = Vec::with_capacity(89);
         for (prefix, sdr, hdr) in [
             ("standard", &std_sdr, &std_hdr),
             ("performance", &perf_sdr, &perf_hdr),
@@ -320,6 +345,9 @@ mod fxfg_shaders {
             "luminance",
             &[],
         ));
+        for ((name, _, entry), raw) in REFINEMENT_PASSES.iter().zip(&refinement_raw) {
+            jobs.push((name.to_string(), raw.as_slice(), entry, &[]));
+        }
 
         let workers = thread::available_parallelism()
             .map(|n| n.get())
@@ -348,6 +376,7 @@ mod fxfg_shaders {
 
         let mut out = String::with_capacity(4 * 1024 * 1024);
         out.push_str("namespace fxshader {\n");
+        out.push_str("#define FX_EMBED_RANKED_FLOW 1\n");
         emit(&mut out, "standardSource", &midpoint_raw);
         emit(&mut out, "performanceSource", &perf_raw);
         for (name, bytes) in &compiled {
@@ -509,6 +538,7 @@ fn main() {
             .define("FRAYXEL_STATIC", None)
             .define("FX_AUTO_PAN", None)
             .define("FX_EMBED_SHADERS", None)
+            .define("FX_LINE_FLOW", None)
             .define("FX_OPTIONAL_COMPILER", None);
 
         let vpl_path = alvr_filesystem::deps_dir().join("windows/libvpl/alvr_build");
