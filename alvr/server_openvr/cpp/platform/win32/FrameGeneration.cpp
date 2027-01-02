@@ -433,6 +433,7 @@ struct Generator {
     double refresh, output = 0; // FPS. Without an output limit each game frame gets the multiplier.
     float scale;
     bool foveated, linear;
+    bool unlocked = false; // The game runs at a rate of its own.
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext4> context;
     ComPtr<ID3D11Multithread> shared;
@@ -449,6 +450,7 @@ struct Generator {
     Image* previous = nullptr;
     lsfg::Timer timer;
     lsfg::Pacer pacer;
+    lsfg::Resampler resampler; // instead of the pacer and the cadence when unlocked
     lsfg::Cadence cadence;
     lsfg::Cost processing;
     GpuLoad load;
@@ -554,7 +556,7 @@ struct Generator {
     }
 
     // Every slot of the output gets an image. The game runs at a whole fraction of that rate, so
-    // that all of its frames are among them.
+    // that all of its frames are among them. Without a limit it runs as fast as it can instead.
     void SetRates() {
         const double cap = config.syncInterval ? refresh / config.syncInterval : 0;
         double limit = std::min<double>(config.baseFpsLimit, refresh);
@@ -577,6 +579,9 @@ struct Generator {
                                        : 1;
         cadence
             = { 1000 / output, std::max(steps, shortest), std::ceil(shortest - 0.01), limit != 0 };
+        unlocked = limit == 0;
+        if (unlocked)
+            resampler = { 1000 / output, shortest * 1000 / output };
     }
 
     void CreateComposition() {
@@ -988,9 +993,11 @@ struct FrameGeneration::Impl {
         if (!hardRestart && !suspend && g.previous) {
             // SteamVR can start two frames with one refresh. The motion still goes on.
             const auto& last = *g.previous;
-            if (slot.refresh <= last.refresh)
+            if (slot.refresh <= last.refresh) {
+                const double steps = (slot.arrival - last.arrival) / unit;
                 slot.refresh = last.refresh
-                    + unit * std::max(1., std::round((slot.arrival - last.arrival) / unit));
+                    + unit * (g.unlocked ? std::max(0.5, steps) : std::max(1., std::round(steps)));
+            }
             interval = slot.refresh - last.refresh;
         }
         const double busy
@@ -1023,6 +1030,7 @@ struct FrameGeneration::Impl {
                 g.recentGpu
             );
         }
+        const double nudge = g.unlocked ? GetPhaseNudgeMs() : 0;
         std::vector<Job> batch;
         uint64_t after = lastOutput;
         unsigned missing = 0;
@@ -1031,6 +1039,7 @@ struct FrameGeneration::Impl {
             if ((hardRestart || suspend) && (g.previous || suspend)) {
                 g.engine->reset();
                 g.pacer = { };
+                g.resampler.restart();
                 g.previous = nullptr;
                 g.previousPrepared = false;
             }
@@ -1066,12 +1075,10 @@ struct FrameGeneration::Impl {
                     }
                 }
             } else {
-                const auto plan = g.pacer.plan(
-                    slot.refresh,
-                    slot.arrival + std::min(cost, MAX_PACER_GPU_TIME),
-                    g.cadence.slot(),
-                    g.config.multiplier
-                );
+                const double ready = slot.arrival + std::min(cost, MAX_PACER_GPU_TIME);
+                const auto plan = g.unlocked
+                    ? g.resampler.plan(slot.refresh, ready, nudge)
+                    : g.pacer.plan(slot.refresh, ready, g.cadence.slot(), g.config.multiplier);
                 // LSFG 4 estimates both flows in push_frame. Defer this until a gap has a
                 // usable tracking sample. LSFG 3's UI detection needs three successive inputs.
                 bool prepared = false;
@@ -1165,9 +1172,9 @@ struct FrameGeneration::Impl {
             slot.arrival - slot.refresh,
             interval,
             missed,
-            g.cadence.steps(),
+            g.unlocked ? 0 : g.cadence.steps(),
             batch.size(),
-            g.pacer.delay(),
+            g.unlocked ? g.resampler.delay() : g.pacer.delay(),
             gpuTime,
             busy,
             cpu,
@@ -1468,6 +1475,8 @@ double FrameGeneration::Throttle() {
     if (config.gpuQueuedFrames >= 0 && g.frameCount > uint64_t(config.gpuQueuedFrames)) {
         WaitFence(g.frameFence.Get(), g.frameCount - config.gpuQueuedFrames, m->stop.value, 100);
     }
+    if (g.unlocked)
+        return g.resampler.next(lsfg::now());
     return g.cadence.slot() ? g.cadence.next(lsfg::now(), m->repeated, GetPhaseNudgeMs()) : 0;
 }
 

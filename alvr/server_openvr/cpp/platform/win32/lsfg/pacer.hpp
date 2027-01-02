@@ -12,21 +12,16 @@ struct Output {
     bool interpolated() const noexcept { return phase < 1; }
 };
 
-// Spreads the images between two game frames evenly.
-class Pacer {
+// The delay that recent frames needed, ignoring a single transient outlier once enough samples
+// exist so one GPU hiccup does not pin latency high for a full window.
+class DelayHistory {
     struct Need {
         double time, delay;
     };
-    double previous_ = 0, delay_ = 0, shown_ = 0;
-    double next_ = 1; // steps from the previous game frame to the next image
-    unsigned catching_ = 0; // images left of a run that gets ahead by one slot
-    bool started_ = false;
     std::array<Need, 256> needs_ { };
     size_t count_ = 0;
-    std::array<Output, 101> outputs_ { };
 
-    // The delay that recent frames needed, ignoring a single transient outlier once enough samples
-    // exist so one GPU hiccup does not pin latency high for a full window.
+public:
     double needed(double time, double delay) noexcept {
         needs_[count_++ % needs_.size()] = { time, delay };
         double first = 0, second = 0;
@@ -45,6 +40,16 @@ class Pacer {
         }
         return recent >= 8 ? std::max(delay, second) : std::max(delay, first);
     }
+};
+
+// Spreads the images between two game frames evenly.
+class Pacer {
+    double previous_ = 0, delay_ = 0, shown_ = 0;
+    double next_ = 1; // steps from the previous game frame to the next image
+    unsigned catching_ = 0; // images left of a run that gets ahead by one slot
+    bool started_ = false;
+    DelayHistory history_;
+    std::array<Output, 101> outputs_ { };
 
 public:
     double delay() const noexcept { return delay_; }
@@ -59,7 +64,7 @@ public:
             started_ = true;
             previous_ = content;
             shown_ = ready;
-            delay_ = needed(ready, ready - content);
+            delay_ = history_.needed(ready, ready - content);
             outputs_[0] = { content, 1, ready };
             return { outputs_.data(), 1 };
         }
@@ -81,7 +86,8 @@ public:
             // Track the frame's true steady-state requirement (next_=1) in needed() so temporary
             // next_ < 1 dips during catching_ do not pollute the history with fake high delays.
             const double steadyRequired = whole ? ready - previous_ - step : required;
-            const double goal = std::min(needed(ready, steadyRequired), required + 3 * step);
+            const double goal
+                = std::min(history_.needed(ready, steadyRequired), required + 3 * step);
             delay_ = std::max(delay_, required);
             if (slot && !catching_ && delay_ - goal >= slot)
                 catching_ = 8;
@@ -101,6 +107,94 @@ public:
         next_ -= steps;
         previous_ = content;
         return { outputs_.data(), n };
+    }
+};
+
+// Fills every slot while the game runs at a rate of its own, such as 74 FPS in a 120 FPS stream.
+// The slots keep the pace of the headset and never move for a late frame. Each image shows the
+// moment of the motion that is due in its slot.
+class Resampler {
+    double slot_ = 0, shortest_ = 0; // ms per image, and the least per game frame
+    double start_ = 0; // when SteamVR was told to start the last game frame
+    double refresh_ = 0, interval_ = 0; // of the last game frame, and the average between them
+    double moment_ = 0; // that the last game frame shows
+    double image_ = 0, shown_ = 0; // the moment that the last image shows, and when it does
+    double speed_ = 1; // of the motion, which differs a little while the delay is adjusted
+    bool whole_ = false; // The last game frame is an image itself.
+    DelayHistory history_;
+    std::array<Output, 101> outputs_ { };
+
+public:
+    Resampler() = default;
+    Resampler(double slot, double shortest) noexcept
+        : slot_(slot)
+        , shortest_(shortest) { }
+
+    double delay() const noexcept { return shown_ - image_; }
+
+    // The next game frame has none before it to start from. The slots go on.
+    void restart() noexcept { refresh_ = 0; }
+
+    // refresh started the game frame and ready is when its first image can be sent. nudge gently
+    // shifts the slots into phase with the headset.
+    std::span<const Output> plan(double refresh, double ready, double nudge) noexcept {
+        const double interval = refresh - refresh_;
+        if (!refresh_ || interval <= 0 || interval > 115) {
+            const double slots = shown_ ? std::max(1., std::ceil((ready - shown_) / slot_)) : 0;
+            shown_ = shown_ ? shown_ + slots * slot_ : ready;
+            refresh_ = moment_ = image_ = refresh;
+            interval_ = 0;
+            speed_ = 1;
+            whole_ = true;
+            outputs_[0] = { refresh, 1, shown_ };
+            return { outputs_.data(), 1 };
+        }
+        interval_ = interval_ ? interval_ + 0.1 * (interval - interval_) : interval;
+        // An engine reads its clock somewhere between the refresh before and this one. The middle
+        // keeps an uneven pair of frames from playing one too fast and the other too slow.
+        const double moment
+            = std::max(refresh + 0.5 * (interval_ - interval), moment_ + 0.1 * slot_);
+        // An image this close to a game frame shows that frame. Close to the full rate more of them
+        // do, as the game might hold that rate without the work for the images in between.
+        const double step = speed_ * slot_, edge = (interval_ < 1.15 * slot_ ? 0.1 : 0.05) * slot_;
+        const double first = std::max(image_ + step, moment_ + edge);
+        // Leave slots empty rather than sending a very late image that the headset drops.
+        double display = shown_ + slot_ + std::clamp(nudge, -0.08, 0.08);
+        if (ready - display > 0.6 * slot_)
+            display += slot_ * std::ceil((ready - display) / slot_ - 0.6);
+        size_t n = 0;
+        bool whole = false;
+        for (double time = first; time <= moment + edge && n < outputs_.size(); time += step) {
+            whole = time >= moment - edge;
+            outputs_[n++] = { time, whole ? 1 : (time - moment_) / (moment - moment_), display };
+            image_ = time;
+            shown_ = display;
+            display += slot_;
+        }
+        // Sooner or later an image falls right behind a game frame and has to wait for the next
+        // one, unless the game runs at a whole fraction of the stream. That image may be a little
+        // late, because the headset waits for it. This keeps the delay lower.
+        const double base = whole && whole_ ? first : moment_ + edge + 0.25 * slot_;
+        const double missing = (history_.needed(ready, ready - base) - delay()) / slot_;
+        speed_ = 1 - std::clamp(missing * (missing > 0 ? 0.125 : 0.05), -0.125, 0.125);
+        whole_ = whole;
+        refresh_ = refresh;
+        moment_ = moment;
+        return { outputs_.data(), n };
+    }
+
+    // When to start the next game frame: at once. Waiting for a slot would make a steady game
+    // uneven. Only one that is faster than the stream waits, for the moment of an image.
+    double next(double time) noexcept {
+        double due = std::max(time, start_ + shortest_);
+        if (due > time) {
+            const double step = speed_ * slot_;
+            const double image = image_ + step * std::round((due - image_) / step);
+            due += std::clamp(image - due, -0.05 * slot_, 0.05 * slot_);
+            // SteamVR's vrcompositor times out waiting for PostPresent after 100 ms.
+            due = std::clamp(due, time, time + 85);
+        }
+        return start_ = due;
     }
 };
 
